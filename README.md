@@ -95,6 +95,16 @@ from them (replay is dropped if the GPU count changed). `flashsac.pt` also suppo
 deterministic rollout. The implementation uses the
 [FlashSAC authors' PyTorch networks and updates](https://github.com/Holiday-Robot/FlashSAC/tree/87edc9061150ae9e962dd84e6544e27a1554b3ab).
 
+The same training entrypoint also accepts 37D Dynamic-FM checkpoints. Place their
+`humanoid_diffusion/` and `dynamic_fm.py` inference sources in `FM_DIR/inference_source/`.
+Joint plans are converted to the official tracker's five points using batched FK and measured-ground
+leg odometry. Dynamic-FM observations have eight visual tokens plus one state token.
+For a CSP checkpoint, `--csp-control` adds one action selecting the context timestep in [0,1].
+The actor observes clean tokens; cached visual features are perturbed once per plan and shared by
+all ODE steps. The FM stays frozen. The context policy starts near level 0.02 and its value is logged
+under `csp/level_mean`. `--noise-repeat` uses 37 latent coordinates plus this one CSP coordinate.
+Saved `flashsac.pt` files include the CSP action-interface flag and the FM source path.
+
 ## Run
 
 All commands below run from the workspace root. The existing `can-pnp-check`, `can-pnp-run`

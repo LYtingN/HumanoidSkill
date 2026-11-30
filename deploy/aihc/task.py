@@ -18,7 +18,8 @@ from urllib.parse import urlencode
 ROOT = Path(__file__).resolve().parents[2]
 HERE = Path(__file__).resolve().parent
 REMOTE_ROOT = "/root/workspace/HumanoidSkill"
-PROFILES = ("supermimic", "can-pnp-dsrl", "can-pnp-v3", "fivepoint-flashsac", "morphmimic-five", "dynamic-fm")
+PROFILES = ("supermimic", "can-pnp-dsrl", "can-pnp-v3", "fivepoint-flashsac", "morphmimic-five", "dynamic-fm",
+            "overcommand-eval", "fivepoint-s0")
 
 
 def read_json(path):
@@ -43,7 +44,21 @@ def aihc(site, args):
     return [binary, *args, "-C", str(Path(site["aihc_config"]).expanduser())]
 
 
+def setting(settings, key):
+    """A profile field; a (field, name) key reads one entry of a mapping field."""
+    if isinstance(key, tuple):
+        field = settings.get(key[0])
+        return field.get(key[1], "") if isinstance(field, dict) else ""
+    return settings.get(key, "")
+
+
 def input_paths(profile, settings):
+    if profile == "overcommand-eval":
+        # Evaluation only: FlashSAC noise actors by label, with the FM and tracker they were trained on.
+        labels = settings.get("checkpoints") if isinstance(settings.get("checkpoints"), dict) else {}
+        tuned = settings.get("tracker_weights") if isinstance(settings.get("tracker_weights"), dict) else {}
+        return [("fm", "file"), ("tracker_release", "dir"), *((("checkpoints", label), "file") for label in labels),
+                *((("tracker_weights", label), "file") for label in tuned)]
     if profile == "dynamic-fm":
         paths = [("dataset", "dir"), ("vision_checkpoint", "file")]
         if settings.get("comparison_checkpoint"):
@@ -56,6 +71,10 @@ def input_paths(profile, settings):
     if profile == "fivepoint-flashsac":
         # The FM's frozen inference_source sits beside it; the release holds source/ and the ONNX export.
         return [("fm", "file"), ("tracker_release", "dir")]
+    if profile == "fivepoint-s0":
+        # PPO on the tracker under the frozen noise actor `s1`; optionally from earlier fine-tuned weights.
+        paths = [("fm", "file"), ("tracker_release", "dir"), ("s1", "file")]
+        return paths + ([("init_tracker_weights", "file")] if settings.get("init_tracker_weights") else [])
     return [("tracker", "file"), ("diffusion", "file"), ("diffusion_repo", "dir")]
 
 
@@ -95,16 +114,31 @@ def blockers(site, profile, settings):
     if site.get("shared_memory_gib", 0) > site.get("memory_gib", 0):
         errors.append("shared_memory_gib must not exceed memory_gib")
     for key, _ in input_paths(profile, settings):
-        value = settings.get(key, "")
-        if not value or not value.startswith("/mnt/cfs/") or ".." in Path(value).parts:
+        value = setting(settings, key)
+        if not isinstance(value, str) or not value.startswith("/mnt/cfs/") or ".." in Path(value).parts:
             errors.append(f"{profile}: {key} must be an existing absolute CFS path")
+    if profile == "overcommand-eval":
+        labels = settings.get("checkpoints")
+        if not isinstance(labels, dict) or not labels or not all(re.fullmatch(r"[A-Za-z0-9_.-]+", k) for k in labels):
+            errors.append("overcommand-eval: checkpoints must map plain labels to CFS checkpoint files")
+        tuned = settings.get("tracker_weights", {})
+        if not isinstance(tuned, dict) or (isinstance(labels, dict) and set(tuned) - set(labels)):
+            errors.append("overcommand-eval: tracker_weights must map checkpoint labels to CFS weight files")
+        if settings.get("conditions", "full") not in ("full", "core", "physics", "load", "demo"):
+            errors.append("overcommand-eval: conditions must be full, core, physics, load or demo")
+        if type(settings.get("jobs", 1)) is not int or settings.get("jobs", 1) < 1:
+            errors.append("overcommand-eval: jobs must be a positive integer")
+        if site.get("gpu_count") != 1:
+            errors.append("overcommand-eval runs on one GPU; set resources.gpu_count to 1")
+    if profile == "fivepoint-s0" and site.get("gpu_count") != 1:
+        errors.append("fivepoint-s0 runs in one process; set resources.gpu_count to 1")
     args = settings.get("args", [])
     if not isinstance(args, list) or not all(isinstance(x, str) for x in args):
         errors.append("args must be a JSON array of strings")
     else:
         reserved = ("--log-root", "--run-name", "--out-dir", "--tracker-checkpoint",
                     "--diffusion-checkpoint", "--diffusion-repo", "--data.library", "--data.npz-dir",
-                    "--fm", "--tracker-release")
+                    "--fm", "--tracker-release", "--s1", "--init-tracker-weights")
         if any(x.split("=", 1)[0] in reserved for x in args):
             errors.append("Set data/checkpoint/output options through profile fields, not args.")
     return errors
@@ -124,6 +158,21 @@ def job_spec(site, manifest):
         entry = shlex.join(args) + " 2>&1 | tee -a train.log"
         if site["gpu_count"] > 1:
             entry = f"MORPHMIMIC_GPU_COUNT={site['gpu_count']} " + entry
+    if manifest.get("profile") == "overcommand-eval":
+        settings = manifest["settings"]
+        env = {"PYTHON_BIN": python, "OUT": remote + "/outputs", "FM": settings["fm"],
+               "TRACKER_RELEASE": settings["tracker_release"], "JOBS": str(settings.get("jobs", 1)),
+               "CHECKPOINTS": " ".join(f"{k}={v}" for k, v in settings["checkpoints"].items()),
+               "MUJOCO_GL": "disable"}
+        if settings.get("phases"):
+            env["PHASES_TO_RUN"] = " ".join(settings["phases"])
+        if settings.get("tracker_weights"):
+            env["TRACKER_WEIGHTS"] = " ".join(f"{k}={v}" for k, v in settings["tracker_weights"].items())
+        if settings.get("conditions"):
+            env["CONDITIONS"] = settings["conditions"]
+        entry = shlex.join(["env", *(f"{k}={v}" for k, v in env.items()), "bash",
+                            code + "/experiments/launch/eval_overcommand_sweep.sh",
+                            *settings.get("args", [])]) + " 2>&1 | tee -a train.log"
     command = "\n".join([
         "set -euo pipefail", "mountpoint -q /mnt/cfs",
         f"cd {q(remote)}", f"echo {q(manifest['source_sha256'] + '  source.tar.gz')} | sha256sum -c -",
@@ -148,6 +197,14 @@ def job_spec(site, manifest):
 
 def digest(path):
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+
+def portable_source_link(root, path):
+    """Keep reviewed in-repository asset links portable in the code snapshot."""
+    target = path.resolve()
+    if not target.is_relative_to(root.resolve()):
+        raise ValueError(f"Source symlink leaves the repository: {path.relative_to(root)}")
+    return os.path.relpath(target, path.parent)
 
 
 def api_get(site, url, version=None):
@@ -241,7 +298,10 @@ def prepare(site, profile, settings):
             if not path.exists():
                 continue  # deleted working-tree file
             if path.is_symlink():
-                raise ValueError(f"Source symlink needs review: {relative}")
+                link = archive.gettarinfo(str(path), arcname=str(relative))
+                link.linkname = portable_source_link(ROOT, path)
+                archive.addfile(link)
+                continue
             if path.is_file():
                 if path.stat().st_size > 50 * 1024 * 1024:
                     raise ValueError(f"Large source file; put datasets on CFS: {relative}")
@@ -284,7 +344,7 @@ def submit(destination):
         raise ValueError("\n".join(errors))
     checks = ["set -euo pipefail", "mountpoint -q /mnt/cfs"]
     for key, kind in input_paths(manifest["profile"], manifest["settings"]):
-        checks.append(f"test -{'f' if kind == 'file' else 'd'} {shlex.quote(manifest['settings'][key])}")
+        checks.append(f"test -{'f' if kind == 'file' else 'd'} {shlex.quote(setting(manifest['settings'], key))}")
     ssh(site, "bash -lc " + shlex.quote("\n".join(checks)), timeout=30)
     # mkdir without -p on the run itself prevents overwriting an existing run.
     remote = manifest["remote_run"]

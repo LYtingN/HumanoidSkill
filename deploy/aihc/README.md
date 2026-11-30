@@ -27,6 +27,8 @@
 - `supermimic`：`library` 为 compact library `.pt`，或填写含运动 `.npz` 的 `npz_dir`。两者均有值时使用 `library`。
 - `can-pnp-dsrl` / `can-pnp-v3`：填写 `tracker`、`diffusion` 两个检查点，以及外部 `Humanoid-Diffusion` 源码的 `diffusion_repo`。这些都应是任务能访问的 `/mnt/cfs/...` 路径。外部代码及检查点内部引用的资产也必须备齐；建议固定外部 Git commit。
 - `fivepoint-flashsac`：`fm` 为五点 FM 权重（同目录须有 `inference_source/`），`tracker_release` 为 MorphMimic v0.1 发布目录（含 `source/` 和 `morphmimic_policy/`）。工具固定传入 `--auto-resume`；8 个进程各自采样、各存一份 replay，并同步平均梯度，`--batch-size` 是每卡批量。该入口需要 AIHC 环境中的 `onnxruntime` 和 `pyzmq`（v0.1 的 `policy_node` 在导入时使用）。
+- `fivepoint-s0`：在 can-pnp 闭环里用 PPO 微调五点 tracker（`experiments/train_s0_fivepoint.py`），S1 冻结。`s1` 是 FlashSAC 噪声策略文件，`fm`、`tracker_release` 同 `fivepoint-flashsac`，可选 `init_tracker_weights` 从已有的微调权重开始；单进程，`resources.gpu_count` 必须为 1。输出 `outputs/s0.pt`，作为 `--tracker-weights` 传给 `fivepoint-flashsac` 和评估。
+- `overcommand-eval`：只做评估，不训练。`checkpoints` 是 `{标签: FlashSAC 噪声策略文件}`，`fm` 和 `tracker_release` 同 `fivepoint-flashsac`；`resources.gpu_count` 必须为 1。入口是 `experiments/launch/eval_overcommand_sweep.sh`：每个 checkpoint、每个起始阶段（可选 `phases`）跑全部 S0 侧扰动条件，同一张卡上同时跑 `jobs` 个；`args` 传给每次评估；`conditions` 为 `full`（默认）、`core`（只保留 3/6 cm 偏移，无 1.0 kg）、`physics`（只改物理：罐子 0.62/1.0/1.5 kg，手指-罐子摩擦 0.5/0.3，脚-地面摩擦 0.4/0.25）、`load`（只改罐子：0.3/0.62/1.0 kg）或 `demo`（不用 S1，直接把示范的五点标签当计划，罐子 0.1/0.62/1.0 kg）。结果在 run 的 `outputs/<标签>/<阶段>/<条件>`，汇总表打印在 `train.log` 末尾。
 - 可选 `resources`（`gpu_count`、`cpu`、`memory_gib`、`shared_memory_gib`）和 `priority`（`high` / `normal` / `low`）只覆盖该 profile 的任务资源和优先级，其余沿用 `site.local.json`。
 - `args` 是额外训练参数数组，例如 `["--iterations", "100"]`。输出路径和上述数据路径由工具统一传入，避免重复覆盖。
 

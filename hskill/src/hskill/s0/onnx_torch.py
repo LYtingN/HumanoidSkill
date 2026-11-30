@@ -43,6 +43,18 @@ class OnnxTorch:
 
     @torch.no_grad()
     def run(self, outputs, feeds):
+        return self.evaluate(outputs, feeds)
+
+    def load_weights(self, weights):
+        """Replace initializers by name (same shapes), e.g. a fine-tuned copy of the policy weights."""
+        for name, value in weights.items():
+            old = self.constants[name]
+            if tuple(old.shape) != tuple(value.shape):
+                raise ValueError(f"{name}: shape {tuple(value.shape)} differs from the graph's {tuple(old.shape)}")
+            self.constants[name] = value.to(device=self.device, dtype=old.dtype)
+
+    def evaluate(self, outputs, feeds):
+        """:meth:`run` without disabling gradients."""
         env = dict(self.constants)
         for name, value in feeds.items():
             env[name] = value if isinstance(value, torch.Tensor) else torch.as_tensor(np.asarray(value), device=self.device)
@@ -131,3 +143,33 @@ class OnnxTorch:
         b = b.transpose(-1, -2) if transB else b
         y = alpha * (a @ b)
         return y + beta * c if c is not None else y
+
+
+class TrainableOnnx(torch.nn.Module):
+    """The floating-point initializers of ``graph`` whose names start with ``prefixes``, as parameters.
+
+    The graph reads the parameters themselves, so :meth:`OnnxTorch.run` (inference) and :meth:`forward`
+    (with gradients) always use the current values."""
+
+    def __init__(self, graph: OnnxTorch, prefixes=("policy.",)):
+        super().__init__()
+        self.graph = graph
+        self.names = [name for name, value in graph.constants.items()
+                      if value.is_floating_point() and name.startswith(tuple(prefixes))]
+        if not self.names:
+            raise ValueError(f"No initializer of the graph starts with {prefixes}")
+        self.weights = torch.nn.ParameterList(torch.nn.Parameter(graph.constants[name].clone()) for name in self.names)
+        for name, weight in zip(self.names, self.weights):
+            graph.constants[name] = weight
+
+    def forward(self, outputs, feeds):
+        return self.graph.evaluate(outputs, feeds)
+
+    def weights_dict(self):
+        return {name: weight.detach().cpu().clone() for name, weight in zip(self.names, self.weights)}
+
+    @torch.no_grad()
+    def load_weights_dict(self, weights):
+        for name, weight in zip(self.names, self.weights):
+            if name in weights:
+                weight.copy_(weights[name].to(weight))

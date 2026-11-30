@@ -197,11 +197,12 @@ class FlashSAC:
         self.target.network.load_state_dict(self.critic.network.state_dict())
         self.calibrated = True
 
-    def update(self, batch):
+    def update(self, batch, actor=True):
+        """One update; ``actor`` False leaves the actor and temperature as they are (critic only)."""
         batch["reward"] = self.normalizer.normalize_rewards(batch["reward"])
         kwargs = dict(device=self.device, use_amp=False, grad_scaler=None)
         info = {}
-        if self.updates % 2 == 0:
+        if self.updates % 2 == 0 and actor:
             info = update_actor(self.actor, self.critic, self.temperature, batch, 0., **kwargs)
             info.update(update_temperature(self.temperature, info["actor/entropy"], self.target_entropy))
             _average_buffers(self.actor.network)

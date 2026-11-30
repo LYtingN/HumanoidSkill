@@ -25,6 +25,34 @@ TRACKER_WINDOWS = ("official", "spread")
 REFERENCE_LEAD = 1
 
 
+def finetuned_export(export, weights, cache=Path(".cache/finetuned_trackers")):
+    """A copy of the release export whose policy.onnx carries fine-tuned weights
+    (experiments/train_s0_fivepoint.py, replaced by initializer name), for the onnxruntime PolicyRunner.
+    The other files are symlinks; the copy is reused while it is newer than ``weights``."""
+    import onnx
+    from onnx import numpy_helper
+
+    weights = Path(weights)
+    out = cache / f"{weights.parent.name}_{weights.stem}"
+    if (out / "policy.onnx").exists() and (out / "policy.onnx").stat().st_mtime > weights.stat().st_mtime:
+        return out
+    out.mkdir(parents=True, exist_ok=True)
+    for f in Path(export).iterdir():
+        if f.name != "policy.onnx" and not (out / f.name).exists():
+            (out / f.name).symlink_to(f.resolve())
+    tracker = torch.load(weights, map_location="cpu", weights_only=True)["tracker"]
+    model = onnx.load(Path(export) / "policy.onnx")
+    found = {init.name: init for init in model.graph.initializer}
+    for name, value in tracker.items():
+        old = numpy_helper.to_array(found[name])
+        if old.shape != tuple(value.shape):
+            raise ValueError(f"{name}: shape {tuple(value.shape)} differs from the graph's {old.shape}")
+        found[name].CopyFrom(numpy_helper.from_array(value.numpy().astype(old.dtype), name))
+    onnx.save(model, out / "policy.onnx")
+    print(f"Wrote {len(tracker)} fine-tuned tensors from {weights} into {out}/policy.onnx", flush=True)
+    return out
+
+
 class HumanFiveReference:
     """Use corresponding robot/human poses in the release's paired standing frame."""
 
@@ -81,10 +109,12 @@ class HumanFiveReference:
 
 class OfficialFiveController(FivePointPlanner):
     def __init__(self, env, fm_path, *, tracker_window="official", release=Path("downloads/morphmimic-v0.1"),
-                 g1_export=None):
+                 g1_export=None, tracker_weights=None):
         super().__init__(env, fm_path)
         export = release / "morphmimic_policy" if g1_export is None else g1_export
         robot_name = "g1_amber" if g1_export is None else "g1"
+        if tracker_weights is not None:
+            export = finetuned_export(export, tracker_weights)
         robot = json.loads((export / f"{robot_name}.json").read_text())["robot"]
         self.reference = HumanFiveReference(release / "source/deploy/vr_teleop/gmr_configs/stand.json",
                                             robot["tracked_bodies"], self.fm.execute_steps,

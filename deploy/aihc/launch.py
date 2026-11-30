@@ -12,6 +12,7 @@ MODULES = {
     "can-pnp-dsrl": (".", "experiments.train_dsrl"),
     "can-pnp-v3": (".", "experiments.train_v3"),
     "fivepoint-flashsac": (".", "experiments.train_fivepoint"),
+    "fivepoint-s0": (".", "experiments.train_s0_fivepoint"),
 }
 
 
@@ -32,6 +33,12 @@ def training_args(profile, settings, output):
         # The script adds FM_DIR/inference_source and TRACKER/source to sys.path itself.
         return ["--fm", settings["fm"], "--tracker-release", settings["tracker_release"],
                 "--out-dir", str(output), "--auto-resume"] + settings.get("args", [])
+    if profile == "fivepoint-s0":
+        # One process (torchrun with a single rank); the run directory's own s0.pt resumes it.
+        init = (["--init-tracker-weights", settings["init_tracker_weights"]]
+                if settings.get("init_tracker_weights") else [])
+        return ["--fm", settings["fm"], "--tracker-release", settings["tracker_release"], "--s1", settings["s1"],
+                "--out-dir", str(output), *init] + settings.get("args", [])
     return ["--tracker-checkpoint", settings["tracker"],
             "--diffusion-checkpoint", settings["diffusion"],
             "--diffusion-repo", settings["diffusion_repo"],

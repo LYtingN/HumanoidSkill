@@ -23,8 +23,9 @@ from hskill.learners.flashsac.learner import FlashSAC, Replay
 
 # Per-episode outcomes summed over a log window (means are reported).
 EPISODE_STATS = ("return", "length_s", "success", "held", "lifted", "entered_box", "toppled", "thrown",
-                 "env_terminated", "min_gripper_can_m", "min_can_goal_m")
-PHASE_STATS = ("success", "held", "lifted", "entered_box", "toppled", "thrown", "env_terminated", "return")
+                 "env_terminated", "min_gripper_can_m", "min_can_goal_m", "wrist_command_error_m")
+PHASE_STATS = ("success", "held", "lifted", "entered_box", "toppled", "thrown", "env_terminated", "return",
+               "wrist_command_error_m")
 
 
 TRACKER_ROWS = ("box", "goal", "origin_z", "lifted", "entered", "placed", "toppled", "hold", "tilted",
@@ -45,7 +46,8 @@ class FivePointTask:
 
     def __init__(self, env, controller, geometry, seconds, gamma, seed, sampler_seed,
                  phases=PHASES, slack=1.5, margin=4.0, eval_envs=0, eval_offset=0, measured_gripper=True,
-                 reach_weight=0.0, dense_starts=False, task_cfg=None, noise_scale=3.0, noise_repeat=False):
+                 reach_weight=0.0, dense_starts=False, task_cfg=None, noise_scale=3.0, noise_repeat=False,
+                 csp_control=False, track_weight=0.0, track_free=0.02, can_extra_mass=0.0):
         from can_pnp.starts import DenseStarts, GraspStarts, VAL_EPISODES
         from hskill.data.sgs import SuccessGuidedSampler
         from hskill.embodiment.g1_aloha import KEYPOINT_BODIES, RIGHT_EEF
@@ -58,6 +60,19 @@ class FivePointTask:
         # FM latent = noise_scale x bounded SAC action: one frame shared by the whole chunk when repeated
         # (DSRL's pi0 parameterization), else one latent per chunk frame.
         self.noise_scale, self.noise_repeat = noise_scale, noise_repeat
+        # Command honesty: each decision loses track_weight x (its mean wrist command error beyond track_free),
+        # in metres. The error is the distance of each measured wrist from the plan frame of the same control
+        # step (frame k + 1 after execution step k, the frame the official window leads with), over both wrists.
+        # A plan the tracker realizes costs nothing; one that asks for more than happens does. Weight 0: off.
+        self.track_weight, self.track_free = track_weight, track_free
+        # Load randomization: each episode's can weighs up to can_extra_mass kg more, as a constant downward
+        # force on the can (its inertia stays that of the scene's can). 0: the scene's can.
+        self.can_extra_mass = can_extra_mass
+        # Per control step: step_hook(k, stepped, finished, failed, error), the masks [N] of the worlds whose
+        # episode took this step, ended with it, and ended by an environment termination, and the wrist command
+        # error (m) after it. Used by experiments/train_s0_fivepoint.py.
+        self.step_hook = None
+        self.csp_control = csp_control
         self.n, device = env.num_envs, env.device
         self.gamma = gamma
         if "RELEASE" not in phases:
@@ -104,6 +119,12 @@ class FivePointTask:
         self.can = env.scene["can"].data
         robot = controller.robot
         self.kp = [robot.body_names.index(name) for name in KEYPOINT_BODIES]
+        from humanoid_diffusion.keypoints import KP_BODY_NAMES
+        self.wrists = [robot.body_names.index(name) for name in KP_BODY_NAMES[3:5]]  # the plan's points 3, 4
+        self.track_sum = torch.zeros(self.n, device=device)
+        self.extra_mass = torch.zeros(self.n, device=device)
+        self.load_generator = torch.Generator().manual_seed(seed + 7919)
+        self.track_steps = torch.zeros(self.n, device=device)
         self.right_eef = self.kp[RIGHT_EEF]
         idx = robot.indexing
         self.q = torch.cat([idx.free_joint_q_adr, idx.joint_q_adr[controller.body_ids]])
@@ -178,6 +199,10 @@ class FivePointTask:
         self.held_any[ids] = False
         self.grasped[ids] = self.held_start[self.phase[ids]]
         self.min_grip[ids] = math.inf
+        self.track_sum[ids] = 0
+        self.track_steps[ids] = 0
+        if self.can_extra_mass:
+            self.extra_mass[ids] = (torch.rand(len(ids), generator=self.load_generator) * self.can_extra_mass).to(device)
         self.ctrl.reset_worlds(ids)
         return self.observation(ids)
 
@@ -200,18 +225,31 @@ class FivePointTask:
         if not policy_controlled:
             self.policy_episode.zero_()
         ctrl, fm, task, n = self.ctrl, self.ctrl.fm, self.task, self.n
-        cond = obs.reshape(n, fm.n_tokens, fm.n_emb)
+        cond = obs.reshape(n, ctrl.condition_tokens, fm.n_emb)
         # Q and replay use the bounded SAC action. Only the FM receives the scaled latent.
         frames = 1 if self.noise_repeat else fm.horizon
-        noise = (self.noise_scale * action.reshape(n, frames, fm.action_dim)).expand(n, fm.horizon, fm.action_dim)
-        ctrl.set_plan(ctrl.sample(cond, noise))
+        latent_action = action[:, :-1] if self.csp_control else action
+        noise = (self.noise_scale * latent_action.reshape(n, frames, fm.action_dim)).expand(n, fm.horizon, fm.action_dim)
+        if self.csp_control:
+            self.context_level = (action[:, -1] + 1) * .5
+            ctrl.set_plan(ctrl.sample(cond, noise, context_timestep=self.context_level))
+        else:
+            ctrl.set_plan(ctrl.sample(cond, noise))
+        if self.can_extra_mass:
+            # A reset clears external forces: write the load again at every decision.
+            wrench = torch.zeros(n, 1, 3, device=obs.device)
+            wrench[:, 0, 2] = -9.81 * self.extra_mass
+            self.env.scene["can"].write_external_wrench_to_sim(wrench, torch.zeros_like(wrench))
         before = self.potential()
         live = torch.ones(n, dtype=torch.bool, device=obs.device)
         terminal = torch.zeros_like(live)
         auto_any = torch.zeros_like(live)
+        chunk_error = torch.zeros(n, device=obs.device)
+        chunk_steps = torch.zeros(n, device=obs.device)
         for k in range(fm.execute_steps):
             # Render only the frames the next decision's observation history keeps.
             ctrl.render = k >= fm.execute_steps - fm.obs_horizon
+            stepped = live.clone()
             command = ctrl.execute_plan()
             released = ctrl.commanded_width[:, 1] > task.cfg.release_opening
             _, _, terminated, truncated, _ = self.env.step(command)
@@ -227,12 +265,19 @@ class FivePointTask:
             task.step(self.can.root_link_pos_w, self.can.root_link_quat_w, released, accounted, held)
             self.held_any |= held & accounted
             self.grasped |= held & accounted
+            planned = ctrl.plan_pos[:, min(k + 1, fm.horizon - 1), 3:5]
+            error = (planned - ctrl.robot.data.body_link_pos_w[:, self.wrists]).norm(dim=-1).mean(-1)
+            counted = accounted & torch.isfinite(error)
+            chunk_error += torch.where(counted, error, 0.)
+            chunk_steps += counted
             self.min_grip = torch.where(accounted, torch.minimum(self.min_grip, self.gripper_can_distance()),
                                         self.min_grip)
             ends = live & (auto | task.placed | task.toppled | task.thrown)
             terminal |= ends
             auto_any |= auto
             live &= ~(ends | (self.steps >= self.limit))
+            if self.step_hook is not None:
+                self.step_hook(k, stepped, stepped & ~live, auto, error)
             if ctrl.render:
                 ctrl.push_history()
             if not live.any():
@@ -246,11 +291,16 @@ class FivePointTask:
         next_state.masked_fill_(done[:, None], 0.)
         phi = torch.where(terminal, 0., self.potential())
         reward = task.terminal_reward() + self.gamma * phi - before
+        self.track_sum += chunk_error
+        self.track_steps += chunk_steps
+        if self.track_weight:
+            reward = reward - self.track_weight * (chunk_error / chunk_steps.clamp_min(1) - self.track_free).clamp_min(0.)
         self.sampler.observe(self.row, task.placed, done & ~self.eval_mask & self.policy_episode)
         self.episode_return += reward
         stats = torch.stack([self.episode_return, self.steps.float() * self.env.step_dt,
                              *(x.float() for x in (task.placed, self.held_any, task.lifted, task.entered,
-                                                   task.toppled, task.thrown, auto_any)), self.min_grip, task.min_dist], -1)
+                                                   task.toppled, task.thrown, auto_any)), self.min_grip, task.min_dist,
+                             self.track_sum / self.track_steps.clamp_min(1)], -1)
         self.finished = (stats, done)
         self.last_next = (next_obs, next_state)
         return dict(actor_observation=obs, observation=state, action=action, reward=reward,
@@ -316,7 +366,10 @@ def save_state(args, step, rank, world, device, learner, replay, task):
                     noise_scale=args.noise_scale, noise_repeat=args.noise_repeat, upright_release=args.upright_release,
                     throw_speed=args.throw_speed, sampler=task.sampler.state_dict(),
                     episode_seconds=args.episode_seconds, reach_weight=args.reach_weight, dense_starts=args.dense_starts, gripper_hysteresis=args.gripper_hysteresis or None, measured_gripper=args.measured_gripper,
-                    fm=str(args.fm), tracker_release=str(args.tracker_release), tracker_window=args.tracker_window)
+                    fm=str(args.fm), tracker_release=str(args.tracker_release), tracker_window=args.tracker_window,
+                    csp_control=args.csp_control, track_weight=args.track_weight, track_free=args.track_free,
+                    can_extra_mass=args.can_extra_mass,
+                    tracker_weights=args.tracker_weights)
         atomic_save(ckpt, args.out_dir / "flashsac.pt")
         if args.snapshot_every and step % args.snapshot_every == 0:
             atomic_save(ckpt, args.out_dir / f"flashsac-{step:08d}.pt")
@@ -324,6 +377,8 @@ def save_state(args, step, rank, world, device, learner, replay, task):
 
 def load_state(path, args, rank, world, device, learner, replay, task):
     ckpt = torch.load(path, map_location=device, weights_only=True)
+    if ckpt.get("csp_control", False) != args.csp_control:
+        raise ValueError("Resume must preserve the checkpoint's CSP action interface")
     # Checkpoints without the key predate the option and used the spread window.
     trained = ckpt.get("tracker_window", "spread")
     if trained != args.tracker_window:
@@ -384,20 +439,30 @@ def train(args, device, rank, world):
             env.sim.create_graph()
         ctrl = BatchedOfficialFive(env, args.fm, release=args.tracker_release, fm_batch=args.fm_batch,
                                    gripper_hysteresis=tuple(args.gripper_hysteresis) if args.gripper_hysteresis else None,
-                                   tracker_window=args.tracker_window)
+                                   tracker_window=args.tracker_window,
+                                   tracker_weights=(args.tracker_weights if args.tracker_weights and len(args.tracker_weights) > 1
+                                                    else (args.tracker_weights[0] if args.tracker_weights else None)))
         fm = ctrl.fm.eval().requires_grad_(False)
+        if args.csp_control and not (ctrl.dynamic and fm.context_smoothing):
+            raise ValueError("--csp-control requires a Dynamic-FM CSP checkpoint")
         task = FivePointTask(env, ctrl, geometry, args.episode_seconds, args.gamma, seed, args.seed,
                              phases=tuple(args.phases), slack=args.time_slack, margin=args.time_margin,
                              eval_envs=args.eval_envs, eval_offset=rank * args.eval_envs,
                              measured_gripper=args.measured_gripper, reach_weight=args.reach_weight,
                              dense_starts=args.dense_starts,
                              task_cfg=TaskCfg(upright_release=args.upright_release, throw_speed=args.throw_speed),
-                             noise_scale=args.noise_scale, noise_repeat=args.noise_repeat)
-        action_dim = (1 if args.noise_repeat else fm.horizon) * fm.action_dim
+                             noise_scale=args.noise_scale, noise_repeat=args.noise_repeat,
+                             csp_control=args.csp_control, track_weight=args.track_weight, track_free=args.track_free,
+                             can_extra_mass=args.can_extra_mass)
+        action_dim = (1 if args.noise_repeat else fm.horizon) * fm.action_dim + int(args.csp_control)
         # Every rank owns a learner replica (gradients are averaged) and a replay shard.
         torch.manual_seed(args.seed)
-        learner = FlashSAC(fm.n_tokens * fm.n_emb, FEAT_DIM, action_dim, device, args.gamma,
+        learner = FlashSAC(ctrl.condition_tokens * fm.n_emb, FEAT_DIM, action_dim, device, args.gamma,
                            noise_scale=args.noise_scale, target_std=args.target_std)
+        if args.csp_control:
+            # Start near clean conditioning (level .02); the actor can learn the full [0,1] range.
+            with torch.no_grad():
+                learner.actor.network.predictor.mean_bias[-1] = math.atanh(2 * .02 - 1)
         torch.manual_seed(seed)
         # FM tokens are BF16 outputs (cast to FP32): storing them as BF16 is lossless.
         replay = Replay(args.capacity // world, {k: torch.bfloat16 for k in ("actor_observation", "actor_next_observation")})
@@ -412,6 +477,10 @@ def train(args, device, rank, world):
         if args.auto_resume and (args.out_dir / "flashsac.pt").exists():
             resume = args.out_dir / "flashsac.pt"
         start = load_state(resume, args, rank, world, device, learner, replay, task) if resume else 0
+        if rank == 0:
+            print(json.dumps(dict(fm_type=fm.policy_type, frozen_fm=True, action_dim=action_dim,
+                                  condition_tokens=ctrl.condition_tokens, csp_control=args.csp_control,
+                                  world_size=world, worlds_per_gpu=n)), flush=True)
         writer = None
         if rank == 0 and args.tensorboard:
             from torch.utils.tensorboard import SummaryWriter
@@ -434,6 +503,9 @@ def train(args, device, rank, world):
             if learner.updates == 0:
                 # Before learning, sample the FM prior exactly (clamped to the action bound).
                 action[train_mask] = torch.randn(n_train, action_dim, device=device).clamp(-args.noise_scale, args.noise_scale) / args.noise_scale
+                if args.csp_control:
+                    action[train_mask, -1] = torch.tanh(math.atanh(2 * .02 - 1)
+                        + learner.config["prior_std"] * torch.randn(n_train, device=device))
             else:
                 action[train_mask] = learner.act(obs[train_mask], reset)
             if eval_mask.any():
@@ -473,9 +545,13 @@ def train(args, device, rank, world):
                 tick = time.perf_counter()
                 if not learner.calibrated:
                     learner.calibrate(replay.sample(min(replay.size, args.calibration_size), device))
+                # A resumed run starts with an empty replay: until it holds whole episodes again, only the
+                # critic learns (from the resumed actor's data), or the actor follows a critic fitted to
+                # the first seconds of every episode.
+                actor_learns = step > start + args.critic_only_steps
                 for _ in range(args.updates_per_step):
                     # The actor and temperature update every second step: keep their latest values.
-                    metrics.update(learner.update(replay.sample(args.batch_size, device)))
+                    metrics.update(learner.update(replay.sample(args.batch_size, device), actor=actor_learns))
                 update_s += time.perf_counter() - tick
             if step % args.log_every == 0 or step == args.steps:
                 if world > 1:
@@ -522,6 +598,9 @@ def train(args, device, rank, world):
                             row[f"sgs/{name}_success"] = success
                     row.update(task.sampler.metrics())
                     row.update(metrics)
+                    if args.csp_control:
+                        level = task.context_level[train_mask]
+                        row.update({"csp/level_mean": level.mean().item(), "csp/level_max": level.max().item()})
                     print(json.dumps(row), flush=True)
                     if writer is not None:
                         for key, value in row.items():
@@ -570,12 +649,23 @@ def main():
     p.add_argument("--reach-weight", type=float, default=1.0,
                    help="Weight of the potential-based reach shaping (gripper-to-can distance until the can "
                         "is first held; 0 disables). The can-to-goal shaping has weight 1")
+    p.add_argument("--track-weight", type=float, default=0.0,
+                   help="Reward lost per decision and metre of mean wrist command error beyond --track-free "
+                        "(the measured wrists against the plan frame of the same step); 0 disables")
+    p.add_argument("--track-free", type=float, default=0.02, help="Wrist command error (m) that costs nothing")
+    p.add_argument("--can-extra-mass", type=float, default=0.0,
+                   help="Each episode's can weighs up to this many kg more (uniform; a downward force on the can)")
+    p.add_argument("--tracker-weights", nargs="+",
+                   help="Fine-tuned tracker weights (experiments/train_s0_fivepoint.py) replacing the release's. "
+                        "Several (\"released\" for the release's own): world i runs entry i %% count")
     p.add_argument("--episode-seconds", type=float, default=30., help="Cap on every configuration's time budget")
     p.add_argument("--noise-scale", type=float, default=3.0,
                    help="FM latent bound: latent = noise-scale x tanh-bounded SAC action (DSRL's action magnitude)")
     p.add_argument("--noise-repeat", action=argparse.BooleanOptionalAction, default=False,
                    help="Steer one frame of FM latent repeated across the chunk (DSRL's pi0 parameterization) "
                         "instead of an independent latent per frame")
+    p.add_argument("--csp-control", action=argparse.BooleanOptionalAction, default=False,
+                   help="Learn one CSP context timestep per chunk alongside the FM latent action")
     p.add_argument("--upright-release", action=argparse.BooleanOptionalAction, default=False,
                    help="Success also needs the can upright and the right gripper commanded open")
     p.add_argument("--throw-speed", type=float, default=0.0,
@@ -603,6 +693,8 @@ def main():
     p.add_argument("--snapshot-every", type=int, default=10000, help="Also keep flashsac-STEP.pt (0 disables)")
     p.add_argument("--save-replay", action=argparse.BooleanOptionalAction, default=True,
                    help="Save each rank's replay shard with the checkpoint for exact resumption")
+    p.add_argument("--critic-only-steps", type=int, default=0,
+                   help="After a (re)start, steps during which only the critic is updated")
     p.add_argument("--resume", type=Path,
                    help="Full flashsac.pt checkpoint to continue from (OUT_DIR/flashsac.pt wins under --auto-resume)")
     p.add_argument("--auto-resume", action="store_true", help="Continue from OUT_DIR/flashsac.pt when present")

@@ -12,6 +12,19 @@ from launch import training_args
 
 
 class SubmissionTests(unittest.TestCase):
+    def test_asset_symlinks_are_portable_and_cannot_escape_source(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "repo"
+            (root / "meshes").mkdir(parents=True)
+            (root / "source").mkdir()
+            link = root / "meshes/asset"
+            link.symlink_to(root / "source", target_is_directory=True)
+            self.assertEqual(task.portable_source_link(root, link), "../source")
+            external = root / "outside"
+            external.symlink_to(Path(directory))
+            with self.assertRaisesRegex(ValueError, "leaves the repository"):
+                task.portable_source_link(root, external)
+
     def setUp(self):
         self.site = task.read_json(task.HERE / "site.example.json")
         self.site.update(image="registry.example/nyx/train:v1", gpu_resource_name="example.com/gpu",
@@ -102,6 +115,41 @@ class SubmissionTests(unittest.TestCase):
         self.assertEqual(args[-2:], ["--steps", "10"])
         local = dict(s, tracker_release="downloads/morphmimic-v0.1", args=["--fm=/tmp/x.pt"])
         self.assertEqual(len(task.blockers(self.site, "fivepoint-flashsac", local)), 2)
+
+    def test_overcommand_eval_runs_the_sweep_on_one_gpu(self):
+        settings = {"fm": "/mnt/cfs/usr/nyx/checkpoints/fm.pt", "tracker_release": "/mnt/cfs/usr/nyx/checkpoints/v0.1",
+                    "checkpoints": {"spread": "/mnt/cfs/usr/nyx/work/a/flashsac.pt"}, "jobs": 4,
+                    "phases": ["PLACE_REACH"], "args": ["--batch", "128"], "resources": {"gpu_count": 1}}
+        site = task.effective_site(self.site, settings)
+        self.assertEqual(task.blockers(self.site, "overcommand-eval", settings), [])
+        self.assertIn((("checkpoints", "spread"), "file"), task.input_paths("overcommand-eval", settings))
+        manifest = {"name": "nyx-test", "profile": "overcommand-eval", "settings": settings,
+                    "remote_run": "/mnt/cfs/usr/nyx/work/HumanoidSkill/runs/nyx-test", "source_sha256": "0" * 64}
+        command = task.job_spec(site, manifest)["jobSpec"]["command"]
+        self.assertIn("experiments/launch/eval_overcommand_sweep.sh --batch 128", command)
+        self.assertIn("CHECKPOINTS=spread=/mnt/cfs/usr/nyx/work/a/flashsac.pt", command)
+        self.assertIn("JOBS=4", command)
+        self.assertNotIn("launch.py", command)
+        self.assertTrue(task.blockers(self.site, "overcommand-eval", dict(settings, resources={"gpu_count": 2})))
+        self.assertTrue(task.blockers(self.site, "overcommand-eval", dict(settings, checkpoints={"a b": "/tmp/x.pt"})))
+        self.assertEqual(task.blockers(self.site, "overcommand-eval", dict(settings, conditions="physics")), [])
+        self.assertEqual(task.blockers(self.site, "overcommand-eval", dict(settings, conditions="load")), [])
+        self.assertEqual(task.blockers(self.site, "overcommand-eval", dict(settings, conditions="demo")), [])
+        self.assertTrue(task.blockers(self.site, "overcommand-eval", dict(settings, conditions="other")))
+
+    def test_fivepoint_s0_profile(self):
+        settings = {"fm": "/mnt/cfs/usr/nyx/checkpoints/fm.pt", "tracker_release": "/mnt/cfs/usr/nyx/checkpoints/v0.1",
+                    "s1": "/mnt/cfs/usr/nyx/work/a/flashsac.pt", "args": ["--num-envs", "8192"],
+                    "resources": {"gpu_count": 1}}
+        self.assertEqual(task.blockers(self.site, "fivepoint-s0", settings), [])
+        self.assertTrue(task.blockers(self.site, "fivepoint-s0", dict(settings, resources={"gpu_count": 2})))
+        self.assertTrue(task.blockers(self.site, "fivepoint-s0", dict(settings, args=["--s1", "/tmp/x.pt"])))
+        self.assertEqual(training_args("fivepoint-s0", dict(settings, init_tracker_weights="/mnt/cfs/usr/nyx/work/b/s0.pt"),
+                                       Path("/out"))[:10],
+                         ["--fm", settings["fm"], "--tracker-release", settings["tracker_release"], "--s1", settings["s1"],
+                          "--out-dir", "/out", "--init-tracker-weights", "/mnt/cfs/usr/nyx/work/b/s0.pt"])
+        with_init = dict(settings, init_tracker_weights="/mnt/cfs/usr/nyx/work/b/s0.pt")
+        self.assertIn(("init_tracker_weights", "file"), task.input_paths("fivepoint-s0", with_init))
 
     def test_profile_resource_and_priority_overrides(self):
         settings = dict(self.settings, resources={"gpu_count": 4, "cpu": 24, "memory_gib": 250,

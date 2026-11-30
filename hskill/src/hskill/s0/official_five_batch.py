@@ -99,6 +99,19 @@ def heading_features_torch(robot_quat, slot_quat):
     return _t_rot6d(rel).flatten(-2)
 
 
+def motion_goal_torch(torso, q, qd, anchor_pos, anchor_quat, pelvis_pos, pelvis_quat):
+    """`morphmimic.model.rewards_torch.goal_features` (anchor "reference") on the device.
+
+    Robot torso orientations [N, 4]; K future reference frames: joints and joint velocities [N, K, 29], torso
+    positions and orientations [N, K, 3 / 4]; the pelvis pose of the first of them [N, 3 / 4] -> [N, K * 67].
+    """
+    yaw = _t_yaw_quat(pelvis_quat)[:, None]
+    origin = torch.cat((pelvis_pos[:, :2], torch.zeros_like(pelvis_pos[:, :1])), -1)[:, None]
+    pos = _t_rotate_back(yaw, anchor_pos - origin)
+    rot = _t_rot6d(_t_quat_mul(_t_quat_inv(torso)[:, None], anchor_quat))
+    return torch.cat((q, qd, pos, rot), -1).flatten(1)
+
+
 def anchor_quat_batch(robot, imu_quat, q):
     """`Robot.anchor_quat` of IMU orientations [N, 4] and native joint positions [N, J]."""
     n = len(q)
@@ -121,15 +134,19 @@ class BatchedHumanFive:
     execution step k; spread: the legacy held frames). Every world replans at the same step.
     """
 
-    def __init__(self, release: Path, n: int, execute_steps: int, horizon: int, device="cpu", window="official"):
-        export = release / "morphmimic_policy"
-        tracked = json.loads((export / "g1_amber.json").read_text())["robot"]["tracked_bodies"]
+    def __init__(self, release: Path, n: int, execute_steps: int, horizon: int, device="cpu", window="official",
+                 weights=None, export=None):
+        # ``export``: a single-G1 export (policy.onnx and g1.json) instead of the release's g1_amber policy.
+        name = "g1_amber" if export is None else "g1"
+        export = release / "morphmimic_policy" if export is None else Path(export)
+        self.export, self.robot_name = export, name
+        tracked = json.loads((export / f"{name}.json").read_text())["robot"]["tracked_bodies"]
         stand = release / "source/deploy/vr_teleop/gmr_configs/stand.json"
         # One reference converts every world's frames: its update is independent per frame.
         self.reference = HumanFiveReference(stand, tracked, execute_steps, horizon=horizon, window=window)
         self.plan_frames = None
         self.k = self.selected = 0  # execution step within the plan; step whose window is loaded
-        self.runner = PolicyRunner(export, "g1_amber", self.reference, interface="human", human_points="five")
+        self.runner = PolicyRunner(export, name, self.reference, interface="human", human_points="five")
         self.robot, self.n = self.runner.robot, n
         self.mask = self.runner.point_mask
         self.length = self.runner.history.length
@@ -148,6 +165,43 @@ class BatchedHumanFive:
             self.graph = OnnxTorch(model, device)
             self.constants = {k: torch.as_tensor(v, device=device) for k, v in self.runner.inputs.items()}
             self.device_features = None
+        # Fine-tuned policy weights (experiments/train_s0_fivepoint.py) replace the release's by name. A list
+        # gives one tracker per entry ("released" or None: the release's weights); world i runs entry i % len.
+        self.graphs, self.groups = None, None
+        if isinstance(weights, (list, tuple)):
+            if self.graph is None:
+                raise ValueError("Fine-tuned tracker weights need the tracker on a GPU")
+            self.graphs = []
+            for entry in weights:
+                graph = OnnxTorch(model, device)
+                if entry not in (None, "released"):
+                    graph.load_weights(torch.load(entry, map_location="cpu", weights_only=True)["tracker"])
+                self.graphs.append(graph)
+            ids = torch.arange(n, device=device)
+            self.groups = [ids[ids % len(weights) == k] for k in range(len(weights))]
+            self.graph = self.graphs[0]
+        elif weights is not None:
+            if self.graph is None:
+                raise ValueError("Fine-tuned tracker weights need the tracker on a GPU")
+            self.graph.load_weights(torch.load(weights, map_location="cpu", weights_only=True)["tracker"])
+        # The export's motion interface (the full-reference teacher of the five-point student), see
+        # enable_motion. ``motion``, when set, is called with the torso orientations [N, 4] and returns the
+        # motion goal [N, 670]; the tracker then acts on it instead of the human goal.
+        self.motion = self.motion_graph = None
+        # Training hook: called as policy(feeds, action) with the graph's device inputs and its action [N, 29];
+        # the action it returns is executed (and becomes the tracker's observed last action).
+        self.policy = None
+
+    def enable_motion(self):
+        """Load the export's ``action_motion`` graph (GPU tracker only)."""
+        import onnx
+
+        model = pruned(onnx.load(self.export / "policy.onnx"), "action_motion")
+        model = onnx.load_from_string(model) if isinstance(model, (bytes, bytearray)) else model
+        self.motion_graph = OnnxTorch(model, self.graph.device)
+        inputs = json.loads((self.export / f"{self.robot_name}.json").read_text())["inputs"]
+        self.motion_constants = {k: torch.as_tensor(np.asarray(v, np.float32), device=self.graph.device)
+                                 for k, v in inputs.items() if k in self.motion_graph.inputs}
 
     def reset(self, ids):
         self.fresh[ids] = True
@@ -203,31 +257,60 @@ class BatchedHumanFive:
         self.history[self.fresh] = frame[self.fresh, None]
         self.fresh[:] = False
         torso = anchor_quat_batch(robot, quat, q)
-        feeds = {"obs_history": self.history.reshape(n, -1),
-                 "human_point_mask": np.broadcast_to(self.mask, (n, len(self.mask))).copy(),
-                 "human_frame_mask": np.ones((n, GOAL_K), bool),
-                 "human_heading_mask": np.ones(n, bool)}
         if not on_device:
-            feeds["human_heading"] = heading_features_batch(torso, self.windows, self.mask).astype(np.float32)
+            feeds = {"obs_history": self.history.reshape(n, -1), **self._masks(),
+                     "human_heading": heading_features_batch(torso, self.windows, self.mask).astype(np.float32)}
             feeds.update(self.runner.inputs, goal_human=self.features)
             action = self.runner.session.run(["action_human"], feeds)[0].astype(np.float64)
         else:
             device = self.graph.device
-            feeds = {k: torch.as_tensor(v, device=device) for k, v in feeds.items()}
-            torso_t = torch.as_tensor(torso, device=device, dtype=torch.float64)
-            feeds["human_heading"] = heading_features_torch(torso_t, self.window_slot_quat[:, w]).float()
-            feeds.update(self.constants, goal_human=self.device_features)
-            action = self.graph.run(["action_human"], feeds)[0].double().cpu().numpy()
+            history, torso_t = torch.as_tensor(self.history, device=device), torch.as_tensor(torso, device=device)
+            if self.motion is not None:
+                feeds = {"obs_history": history.reshape(n, -1), "goal_motion": self.motion(torso_t).float(),
+                         **self.motion_constants}
+                action = self.motion_graph.run(["action_motion"], feeds)[0]
+            else:
+                feeds = self.device_feeds(history, torso_t.double(), w)
+                action = self.device_action(feeds)
+            if self.policy is not None:
+                action = self.policy(feeds, action)
+            action = action.double().cpu().numpy()
         self.last_action = action
         delta = np.zeros((n, robot.num_native))
         delta[:, robot.perm] = robot.sign * action * robot.action_scale[robot.perm]
         return robot.default_joint_pos + delta
 
+    def _masks(self):
+        n = self.n
+        return {"human_point_mask": np.broadcast_to(self.mask, (n, len(self.mask))).copy(),
+                "human_frame_mask": np.ones((n, GOAL_K), bool), "human_heading_mask": np.ones(n, bool)}
+
+    def device_feeds(self, history, torso, w):
+        """The graph's inputs on the device: proprioception histories [N, L, 93] (oldest first), torso
+        orientations [N, 4] (float64) and the goal window of execution step ``w`` of the current plan."""
+        device = self.graph.device
+        w = min(w, self.window_features.shape[1] - 1)
+        feeds = {"obs_history": history.reshape(self.n, -1),
+                 **{k: torch.as_tensor(v, device=device) for k, v in self._masks().items()},
+                 "human_heading": heading_features_torch(torso, self.window_slot_quat[:, w]).float()}
+        feeds.update(self.constants, goal_human=self.window_features[:, w])
+        return feeds
+
+    def device_action(self, feeds):
+        """Actions [N, 29] of the tracker (or of each world's tracker of the pool) for :meth:`device_feeds`."""
+        if self.graphs is None:
+            return self.graph.run(["action_human"], feeds)[0]
+        action = torch.empty(self.n, 29, device=self.graph.device)
+        for graph, rows in zip(self.graphs, self.groups):
+            part = {k: (v[rows] if v.dim() and v.shape[0] == self.n else v) for k, v in feeds.items()}
+            action[rows] = graph.run(["action_human"], part)[0]
+        return action
+
 
 class BatchedOfficialFive(DiffusionObservations):
     def __init__(self, env, fm_path: Path, release: Path = Path("downloads/morphmimic-v0.1"), fm_batch: int = 256,
                  tracker_device=None, gripper_hysteresis=(0.02, 0.05), wrist_height_bias=None,
-                 tracker_window="official"):
+                 tracker_window="official", tracker_weights=None, tracker_export=None):
         self.env = env
         self.tracker_window = tracker_window
         # The v0.1 tracker's steady wrist height error grows with how high the hand is held:
@@ -238,14 +321,21 @@ class BatchedOfficialFive(DiffusionObservations):
         self.fm_batch = fm_batch  # worlds per FM forward pass; bounds peak memory
         self.fm, config = load_policy(fm_path, device=env.device)
         ds = config["dataset"]
-        if (self.fm.action_dim != 47 or tuple(ds["feature_names"]["observation.state"]) != C.BODY_JOINT_NAMES
+        self.dynamic = config["model"].get("policy_type") == "dynamic_fm"
+        if (self.fm.action_dim != (37 if self.dynamic else 47) or tuple(ds["feature_names"]["observation.state"]) != C.BODY_JOINT_NAMES
                 or tuple(FM_POINTS) != ("pelvis", "left_ankle", "right_ankle", "left_wrist", "right_wrist")
                 or self.fm.horizon < self.fm.execute_steps + PREVIEW_FRAMES - 1):
             raise ValueError("Incompatible FM, preview horizon or G1 joint/keypoint layout")
         super().__init__(env, self.fm.obs_horizon, ds["image_size"], "head_camera")
+        self.condition_tokens = self.fm.n_tokens + int(self.dynamic)  # Dynamic-FM appends a state token.
+        self.visual_features = None
+        if self.dynamic:
+            from hskill.s0.dynamic_reference import DynamicReference
+            self.reference = DynamicReference(env.sim.mj_model, env.device, env.step_dt)
         self.n = env.num_envs
         self.tracker = BatchedHumanFive(release, self.n, self.fm.execute_steps, self.fm.horizon,
-                                        device=tracker_device or env.device, window=tracker_window)
+                                        device=tracker_device or env.device, window=tracker_window,
+                                        weights=tracker_weights, export=tracker_export)
         robot = self.tracker.robot
         self.action_term = env.action_manager.get_term("joint_pos")
         if robot.native_joint_names != C.BODY_JOINT_NAMES or tuple(self.action_term.target_names) != C.BODY_JOINT_NAMES:
@@ -274,8 +364,8 @@ class BatchedOfficialFive(DiffusionObservations):
         self.bad_plan = torch.zeros(self.n, dtype=torch.bool, device=env.device)
         self.offset = 0
         self.plan_pos = None
-        print(f"Loaded {fm_path.name} and official v0.1 action_human (g1_amber, five slots, {tracker_window} "
-              f"window) for {self.n} worlds", flush=True)
+        print(f"Loaded {fm_path.name} and v0.1 action_human ({self.tracker.robot_name} of {self.tracker.export}, five "
+              f"slots, {tracker_window} window) for {self.n} worlds", flush=True)
 
     # ------------------------------------------------------------------ episodes
 
@@ -308,12 +398,23 @@ class BatchedOfficialFive(DiffusionObservations):
         if ids is not None:
             images, states = images[ids], states[ids]
         with self.precision:
+            if self.dynamic:
+                features = torch.cat([self.fm.encode_visual(images[i:i + self.fm_batch])
+                                      for i in range(0, len(images), self.fm_batch)])
+                if self.visual_features is None:
+                    self.visual_features = features.new_empty(self.n, *features.shape[1:])
+                self.visual_features[slice(None) if ids is None else ids] = features
+                return self.fm.condition_visual(features, states).float()
             return torch.cat([self.fm.encode(images[i:i + self.fm_batch], states[i:i + self.fm_batch]).float()
                               for i in range(0, len(images), self.fm_batch)])
 
     @torch.no_grad()
-    def sample(self, cond, noise):
+    def sample(self, cond, noise, context_timestep=None):
         with self.precision:
+            if context_timestep is not None:
+                if not self.dynamic or not self.fm.context_smoothing:
+                    raise ValueError("CSP control requires a Dynamic-FM CSP checkpoint")
+                cond = self.fm.condition_visual(self.visual_features, self.history[1], context_timestep).float()
             parts = [self.fm.sample(cond[i:i + self.fm_batch], noise=noise[i:i + self.fm_batch])
                      for i in range(0, len(cond), self.fm_batch)]
         return {k: torch.cat([part[k] for part in parts]) for k in parts[0]}
@@ -328,6 +429,10 @@ class BatchedOfficialFive(DiffusionObservations):
         self.bad_plan = ~(torch.isfinite(pred).flatten(1).all(-1) & torch.isfinite(grip).flatten(1).all(-1)
                           & torch.isfinite(pelvis_pos).all(-1) & torch.isfinite(pelvis_quat).all(-1)
                           & (pelvis_quat.norm(dim=-1) > 1e-8))
+        if self.dynamic:
+            rotation = prediction["root_rotation_pred"]
+            measured = data.joint_pos[:, self.body_ids]
+            self.bad_plan |= ~(torch.isfinite(rotation).flatten(1).all(-1) & torch.isfinite(measured).all(-1))
         if self.bad_plan.any():
             b = self.bad_plan
             pred = torch.where(b[:, None, None], torch.zeros_like(pred), pred)
@@ -335,7 +440,13 @@ class BatchedOfficialFive(DiffusionObservations):
             pelvis_pos = torch.where(b[:, None], torch.zeros_like(pelvis_pos), pelvis_pos)
             pelvis_quat = torch.where(b[:, None], torch.tensor([1., 0., 0., 0.], device=pelvis_quat.device,
                                                                dtype=pelvis_quat.dtype), pelvis_quat)
-        self.plan_pos, self.plan_quat = keypoints_to_world(pred, pelvis_pos, pelvis_quat)
+        if self.dynamic:
+            identity = rotation.new_tensor([1., 0., 0., 1., 0., 0.])
+            rotation = torch.where(self.bad_plan[:, None, None], identity, rotation)
+            measured = torch.where(self.bad_plan[:, None], torch.zeros_like(measured), measured)
+            self.plan_pos, self.plan_quat = self.reference.plan(pred, rotation, pelvis_pos, pelvis_quat, measured)
+        else:
+            self.plan_pos, self.plan_quat = keypoints_to_world(pred, pelvis_pos, pelvis_quat)
         self.grip = grip
         self.offset = 0
         self.tracker.set_plan(self.tracker_targets().cpu().numpy().astype(np.float64),

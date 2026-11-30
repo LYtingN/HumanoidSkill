@@ -130,6 +130,9 @@ def main():
                         help="Plan frames the human/five tracker reads: official = frames k+1..k+10 at execution "
                              "step k (default); spread = the legacy held frames. Default with --flashsac: the "
                              "checkpoint's own (spread for checkpoints that predate the option)")
+    parser.add_argument("--tracker-weights", type=Path,
+                        help="Fine-tuned human/five tracker weights (experiments/train_s0_fivepoint.py s0.pt)")
+    parser.add_argument("--can-mass", type=float, default=.1, help="Target can mass in kg (training: 0.1)")
     parser.add_argument("--episode", type=int, default=3)
     parser.add_argument("--phase", choices=["WALK", "APPROACH", "REACH", "CLOSE", "LIFT", "TURN_WALK", "PLACE_REACH", "LOWER", "RELEASE"],
                         help="WALK uses the scene layout; APPROACH uses the recorded episode start")
@@ -146,6 +149,8 @@ def main():
     args = parser.parse_args()
     if args.flashsac and (args.pico5 or args.tracker or args.g1_five_export):
         parser.error("--flashsac requires the official v0.1 human/five tracker")
+    if args.tracker_weights and (args.pico5 or args.tracker or args.g1_five_export):
+        parser.error("--tracker-weights applies only to the official v0.1 human/five tracker")
     if args.tracker_window is not None and (args.pico5 or args.tracker is not None):
         parser.error("--tracker-window applies only to the official human/five tracker")
     if args.gripper_hysteresis and not (len(args.gripper_hysteresis) == 2
@@ -156,7 +161,7 @@ def main():
     phase = args.phase or ("APPROACH" if args.flashsac or args.pico5 else "CLOSE" if args.record else "WALK")
     seconds = args.seconds
     torch.manual_seed(args.seed)
-    geometry = SceneGeometryCfg(can_mass=.1)
+    geometry = SceneGeometryCfg(can_mass=args.can_mass)
     scene = CanPnpSceneCfg(geometry=geometry, camera=HeadCameraCfg(width=320, height=240))
     env_args = CanPnpEnvCfgArgs(num_envs=1, randomize=False, seed=args.seed, enable_time_out=False, scene=scene)
     if args.pico5:
@@ -177,8 +182,11 @@ def main():
             window = args.tracker_window or "official"
             if args.flashsac and args.tracker_window is None:
                 window = torch.load(args.flashsac, map_location="cpu", weights_only=True).get("tracker_window", "spread")
-            controller = OfficialFiveController(env, args.fm, tracker_window=window, g1_export=args.g1_five_export)
+            controller = OfficialFiveController(env, args.fm, tracker_window=window, g1_export=args.g1_five_export,
+                                                tracker_weights=args.tracker_weights)
             tracker_label = str(args.g1_five_export) if args.g1_five_export else "v0.1 human/five"
+            if args.tracker_weights:
+                tracker_label += f" + {args.tracker_weights}"
         else:
             controller = FivePointController(env, args.fm, args.tracker)
             tracker_label = args.tracker.stem
