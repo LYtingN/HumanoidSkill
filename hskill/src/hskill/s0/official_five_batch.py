@@ -10,13 +10,14 @@ from pathlib import Path
 
 import numpy as np
 import torch
+import torch.nn.functional as F
 from mjlab.utils.lab_api.math import quat_apply_inverse
 
 from deploy.sim2sim.human import HUMAN_SPINE3, _UNDO, _anchor, split_frames
 from deploy.sim2sim.obs import (GOAL_K, PROPRIO_DIM, axis_angle_quat, quat_apply_inverse as np_rotate_back, quat_inv,
                                 quat_mul, rot6d, yaw_quat)
 from deploy.sim2sim.policy_node import PolicyRunner, pruned
-from humanoid_diffusion.keypoints import KP_NAMES as FM_POINTS, keypoints_to_world
+from humanoid_diffusion.keypoints import KP_NAMES as FM_POINTS, keypoints_to_world, matrix_from_quat
 from humanoid_diffusion.model import load_policy
 
 from hskill.embodiment import g1_aloha as C
@@ -310,8 +311,27 @@ class BatchedHumanFive:
 class BatchedOfficialFive(DiffusionObservations):
     def __init__(self, env, fm_path: Path, release: Path = Path("downloads/morphmimic-v0.1"), fm_batch: int = 256,
                  tracker_device=None, gripper_hysteresis=(0.02, 0.05), wrist_height_bias=None,
-                 tracker_window="official", tracker_weights=None, tracker_export=None):
+                 tracker_window="official", tracker_weights=None, tracker_export=None, carry_lead=0.0, lead_limit=0.10,
+                 continue_frames=0, continue_strength=1.0, command_drift=0.0, drift_hold=(1, 6)):
         self.env = env
+        # Command drift (for training the tracker): every plan's wrist targets are moved by an offset per wrist,
+        # up to command_drift m horizontally and half of it vertically, drawn anew after a random number of
+        # decisions in drift_hold (inclusive; 0.16 s each). The offset is part of the plan (plan_pos), so a
+        # tracker rewarded for realizing the plan is rewarded for going where it is told from wherever it is,
+        # not for following a reference that starts at its hands. 0: off.
+        self.command_drift, self.drift_hold = command_drift, drift_hold
+        # Chunk continuation: a new plan's first continue_frames frames are pinned to the frames of the previous
+        # plan that were not executed (inpainted in the sampler; the weight falls linearly from
+        # continue_strength at frame 0 to 0 at frame continue_frames), so the tracker's reference does not
+        # restart at the measured body at every decision. The five points' poses are pinned, the grippers are
+        # not. 0: every plan is sampled afresh.
+        self.continue_frames, self.continue_strength = continue_frames, continue_strength
+        # A tracker follows a reference that runs on its own clock and keeps a standing gap to it; a plan that
+        # restarts at the measured body every decision throws that gap away. With carry_lead > 0 the gap between
+        # the wrist targets last sent and the measured wrists, at the moment of replanning (times carry_lead,
+        # at most lead_limit m), is added to the new plan's wrist targets, so the tracker sees one continuous
+        # reference. The plan itself (plan_pos) is unchanged. 0: targets as planned.
+        self.carry_lead, self.lead_limit = carry_lead, lead_limit
         self.tracker_window = tracker_window
         # The v0.1 tracker's steady wrist height error grows with how high the hand is held:
         # error ~ c0 + c1 * h (m), h the target wrist height above the target pelvis. With (c0, c1)
@@ -364,6 +384,14 @@ class BatchedOfficialFive(DiffusionObservations):
         self.bad_plan = torch.zeros(self.n, dtype=torch.bool, device=env.device)
         self.offset = 0
         self.plan_pos = None
+        self.lead = torch.zeros(self.n, 2, 3, device=env.device)
+        self.drift = torch.zeros(self.n, 2, 3, device=env.device)
+        self.drift_left = torch.zeros(self.n, dtype=torch.long, device=env.device)
+        self.sent, self.sent_valid = None, torch.zeros(self.n, dtype=torch.bool, device=env.device)
+        if carry_lead:
+            from humanoid_diffusion.keypoints import KP_BODY_NAMES
+
+            self.wrist_bodies = [self.robot.body_names.index(name) for name in KP_BODY_NAMES[3:5]]
         print(f"Loaded {fm_path.name} and v0.1 action_human ({self.tracker.robot_name} of {self.tracker.export}, five "
               f"slots, {tracker_window} window) for {self.n} worlds", flush=True)
 
@@ -373,6 +401,9 @@ class BatchedOfficialFive(DiffusionObservations):
     def reset_worlds(self, ids: torch.Tensor):
         """Start the tracker state and FM observation history of worlds ``ids`` afresh."""
         self.tracker.reset(ids.cpu().numpy())
+        self.lead[ids] = 0.0
+        self.sent_valid[ids] = False
+        self.drift_left[ids] = 0
         # A start with the fingers on the can (measured width below fully open) is a closed gripper.
         measured = gripper_opening(self.robot.data.joint_pos[:, self.gripper_ids])[:, 1]
         self.grip_closed[ids] = measured[ids] < C.GRIPPER_OPEN_WIDTH - 0.005
@@ -415,9 +446,52 @@ class BatchedOfficialFive(DiffusionObservations):
                 if not self.dynamic or not self.fm.context_smoothing:
                     raise ValueError("CSP control requires a Dynamic-FM CSP checkpoint")
                 cond = self.fm.condition_visual(self.visual_features, self.history[1], context_timestep).float()
-            parts = [self.fm.sample(cond[i:i + self.fm_batch], noise=noise[i:i + self.fm_batch])
-                     for i in range(0, len(cond), self.fm_batch)]
+            if self.continue_frames and self.sent is not None and bool(self.sent_valid.any()):
+                known, weight = self.continuation()
+                parts = [self.sample_continued(cond[i:i + self.fm_batch], noise[i:i + self.fm_batch],
+                                               known[i:i + self.fm_batch], weight[i:i + self.fm_batch])
+                         for i in range(0, len(cond), self.fm_batch)]
+            else:
+                parts = [self.fm.sample(cond[i:i + self.fm_batch], noise=noise[i:i + self.fm_batch])
+                         for i in range(0, len(cond), self.fm_batch)]
         return {k: torch.cat([part[k] for part in parts]) for k in parts[0]}
+
+    def continuation(self):
+        """What the previous plan still holds, as the sampler's normalized actions [N, H, A], and how firmly each
+        entry of a new plan is pinned to it [N, H, A] (0: free)."""
+        fm, data = self.fm, self.robot.data
+        if self.dynamic:
+            raise ValueError("Chunk continuation is implemented for the five-point FM only")
+        n, horizon, done = self.n, fm.horizon, self.offset
+        left = max(min(horizon - done, self.continue_frames), 0)
+        pos = data.body_link_pos_w[:, self.pelvis]
+        w, x, y, z = F.normalize(data.body_link_quat_w[:, self.pelvis], dim=-1).unbind(-1)
+        yaw = torch.atan2(2 * (w * z + x * y), 1 - 2 * (y * y + z * z))
+        c, s, zero, one = yaw.cos(), yaw.sin(), torch.zeros_like(yaw), torch.ones_like(yaw)
+        heading_inv = torch.stack([c, s, zero, -s, c, zero, zero, zero, one], -1).reshape(n, 3, 3)
+        offset = torch.cat([pos[:, :2], torch.zeros_like(pos[:, 2:3])], -1)
+        known = torch.zeros(n, horizon, fm.action_dim, device=pos.device)
+        weight = torch.zeros_like(known)
+        if left:
+            old_pos, old_quat = self.plan_pos[:, done:done + left], self.plan_quat[:, done:done + left]
+            local = torch.einsum("bij,bhkj->bhki", heading_inv, old_pos - offset[:, None, None, :])
+            rotation = heading_inv[:, None, None] @ matrix_from_quat(old_quat)
+            body = torch.cat((local, rotation[..., :, :2].reshape(n, left, 5, 6)), -1).reshape(n, left, 45)
+            center, scale = fm.action_center.reshape(-1)[:45], fm.action_scale.reshape(-1)[:45]
+            known[:, :left, :45] = torch.nan_to_num((body.float() - center) / scale)
+            ramp = self.continue_strength * (1 - torch.arange(left, device=pos.device) / self.continue_frames)
+            weight[:, :left, :45] = ramp[None, :, None] * self.sent_valid[:, None, None]
+        return known, weight
+
+    def sample_continued(self, cond, noise, known, weight):
+        """``fm.sample`` with the pinned entries held on the straight path from the noise to ``known``."""
+        fm = self.fm
+        sample, start, steps = noise.float(), noise.float(), fm.inference_steps
+        for index in range(steps):
+            sample = sample + weight * (torch.lerp(start, known, index / steps) - sample)
+            time = torch.full((len(cond),), index * fm.time_scale / steps, device=cond.device, dtype=torch.float32)
+            sample = sample + fm.dit(sample, time, cond=cond).float() / steps
+        return fm._action_result(sample + weight * (known - sample))
 
     @torch.no_grad()
     def set_plan(self, prediction):
@@ -440,6 +514,11 @@ class BatchedOfficialFive(DiffusionObservations):
             pelvis_pos = torch.where(b[:, None], torch.zeros_like(pelvis_pos), pelvis_pos)
             pelvis_quat = torch.where(b[:, None], torch.tensor([1., 0., 0., 0.], device=pelvis_quat.device,
                                                                dtype=pelvis_quat.dtype), pelvis_quat)
+        if self.carry_lead and self.sent is not None:
+            gap = self.sent[:, min(self.offset, self.sent.shape[1] - 1), 3:5] - data.body_link_pos_w[:, self.wrist_bodies]
+            gap = torch.nan_to_num(gap, nan=0.0, posinf=0.0, neginf=0.0)
+            gap = gap * (self.lead_limit / gap.norm(dim=-1, keepdim=True).clamp_min(1e-9)).clamp(max=1.0)
+            self.lead = torch.where(self.sent_valid[:, None, None], self.carry_lead * gap, torch.zeros_like(gap))
         if self.dynamic:
             identity = rotation.new_tensor([1., 0., 0., 1., 0., 0.])
             rotation = torch.where(self.bad_plan[:, None, None], identity, rotation)
@@ -447,17 +526,34 @@ class BatchedOfficialFive(DiffusionObservations):
             self.plan_pos, self.plan_quat = self.reference.plan(pred, rotation, pelvis_pos, pelvis_quat, measured)
         else:
             self.plan_pos, self.plan_quat = keypoints_to_world(pred, pelvis_pos, pelvis_quat)
+        if self.command_drift:
+            due = self.drift_left <= 0
+            angle = 2 * torch.pi * torch.rand(self.n, 2, device=pred.device)
+            radius = self.command_drift * torch.rand(self.n, 2, device=pred.device).sqrt()
+            fresh = torch.stack((radius * angle.cos(), radius * angle.sin(),
+                                 self.command_drift * (torch.rand(self.n, 2, device=pred.device) - 0.5)), -1)
+            self.drift = torch.where(due[:, None, None], fresh, self.drift)
+            low, high = self.drift_hold
+            self.drift_left = torch.where(due, torch.randint(low, high + 1, (self.n,), device=pred.device), self.drift_left) - 1
+            self.plan_pos = self.plan_pos.clone()
+            self.plan_pos[:, :, 3:5] += self.drift[:, None].to(self.plan_pos.dtype)
         self.grip = grip
         self.offset = 0
-        self.tracker.set_plan(self.tracker_targets().cpu().numpy().astype(np.float64),
+        self.sent = self.tracker_targets()
+        self.sent_valid[:] = True
+        self.tracker.set_plan(self.sent.cpu().numpy().astype(np.float64),
                               self.plan_quat.cpu().numpy().astype(np.float64))
 
     def tracker_targets(self):
         """Five-point positions sent to the tracker: the plan, with the wrist height pre-compensation."""
+        pos = self.plan_pos
+        if self.carry_lead:
+            pos = pos.clone()
+            pos[:, :, 3:5] += self.lead[:, None].to(pos.dtype)
         if self.wrist_height_bias is None:
-            return self.plan_pos
+            return pos
         c0, c1 = self.wrist_height_bias
-        pos = self.plan_pos.clone()
+        pos = pos.clone()
         wrists = pos[..., 3:5, 2]  # FM points: pelvis, ankles, left wrist, right wrist
         pos[..., 3:5, 2] = wrists - (c0 + c1 * (wrists - pos[..., :1, 2]))
         return pos

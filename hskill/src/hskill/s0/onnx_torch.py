@@ -173,3 +173,47 @@ class TrainableOnnx(torch.nn.Module):
         for name, weight in zip(self.names, self.weights):
             if name in weights:
                 weight.copy_(weights[name].to(weight))
+
+
+class LoraOnnx(torch.nn.Module):
+    """Low-rank adapters on the matrices of ``graph`` whose names start with ``prefixes``.
+
+    The graph's own values stay as they are; a matrix W [a, b] is read as W + up @ down with up [a, rank]
+    (zero at the start, so the graph is unchanged) and down [rank, b]. Only up and down are parameters.
+    :meth:`forward` evaluates with gradients; call :meth:`refresh` after an optimizer step so that
+    :meth:`OnnxTorch.run` (inference) reads the new merged matrices."""
+
+    def __init__(self, graph: OnnxTorch, prefixes=("policy.",), rank=16):
+        super().__init__()
+        self.graph = graph
+        self.names = [name for name, value in graph.constants.items()
+                      if value.is_floating_point() and value.ndim == 2 and name.startswith(tuple(prefixes))]
+        if not self.names or rank < 1:
+            raise ValueError(f"No matrix of the graph starts with {prefixes}, or rank < 1")
+        self.base = [graph.constants[name].detach().clone() for name in self.names]
+        self.up = torch.nn.ParameterList(torch.nn.Parameter(w.new_zeros(w.shape[0], rank)) for w in self.base)
+        self.down = torch.nn.ParameterList(
+            torch.nn.Parameter(torch.randn(rank, w.shape[1], device=w.device, dtype=w.dtype) / w.shape[1] ** 0.5)
+            for w in self.base)
+
+    def merged(self):
+        return [w + up @ down for w, up, down in zip(self.base, self.up, self.down)]
+
+    @property
+    def weights(self):
+        """The merged matrices, detached (as :attr:`TrainableOnnx.weights` for checks)."""
+        return [w.detach() for w in self.merged()]
+
+    @torch.no_grad()
+    def refresh(self):
+        for name, weight in zip(self.names, self.merged()):
+            self.graph.constants[name] = weight
+
+    def forward(self, outputs, feeds):
+        for name, weight in zip(self.names, self.merged()):
+            self.graph.constants[name] = weight
+        return self.graph.evaluate(outputs, feeds)
+
+    def weights_dict(self):
+        """The merged matrices by graph name: what ``tracker_weights`` loads, with no adapter left to carry."""
+        return {name: weight.cpu().clone() for name, weight in zip(self.names, self.weights)}

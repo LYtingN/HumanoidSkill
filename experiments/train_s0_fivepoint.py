@@ -17,6 +17,13 @@ step of each decision. The two streams have their own value heads and discounts:
 tracking error within a fraction of a second, a placement pays seconds later. Their advantages are each
 scaled to unit deviation and added with ``--task-weight``.
 
+``--intent demo`` replaces S1 by the demonstrations' own motion: every decision's plan is the recorded
+five points of the episode's next frames (and its gripper commands), from starts every 0.5 s of every
+training episode, so the tracker practises the motion it is meant to realize instead of a noise actor's
+steered commands. The error ``e`` is then usually widened with ``--pelvis-weight``, ``--ankle-weight`` and
+``--wrist-rot-scale``: the weighted mean distance of the five measured points from the plan frame, plus
+the scale (m / rad) times the mean angle between the measured and planned wrist orientations.
+
 With ``--task-weight 0`` the tracker only learns to realize what it is asked (S0 with its own signal).
 With a positive weight it also learns which errors cost the task. ``--anchor-*`` keep chosen joint groups
 near the released policy's action on the same inputs, so the gait is not unlearned for lack of a
@@ -76,17 +83,26 @@ def train(args):
     from mjlab.utils.lab_api.math import quat_apply_inverse, yaw_quat
     from hskill.learners.flashsac.network import FlashSACActor
     from hskill.s0.official_five_batch import BatchedOfficialFive
-    from hskill.s0.onnx_torch import TrainableOnnx
+    from hskill.s0.onnx_torch import LoraOnnx, TrainableOnnx
 
     device = torch.device("cuda")
     torch.manual_seed(args.seed)
-    s1 = torch.load(args.s1, map_location="cpu", weights_only=True)
-    if s1["algorithm"] != "flashsac" or s1.get("csp_control"):
-        raise ValueError("Expected a five-point FlashSAC noise actor without CSP control")
+    shared = ("tracker_window", "gripper_hysteresis", "measured_gripper", "reach_weight", "dense_starts",
+              "upright_release", "throw_speed", "noise_scale", "noise_repeat")
+    actors, s1 = [], None
+    for path in args.s1:
+        weights = torch.load(path, map_location="cpu", weights_only=True)
+        if weights["algorithm"] != "flashsac" or weights.get("csp_control"):
+            raise ValueError("Expected five-point FlashSAC noise actors without CSP control")
+        cfg = weights["config"]
+        if s1 is not None and (any(weights.get(k) != s1.get(k) for k in (*shared, "feedback_segments"))
+                               or any(cfg[k] != s1["config"][k] for k in ("obs_dim", "action_dim"))):
+            raise ValueError(f"{path} was trained with other task settings than {args.s1[0]}")
+        s1 = s1 or weights
+        actor = FlashSACActor(cfg["blocks"], cfg["obs_dim"], cfg["actor_width"], cfg["action_dim"], cfg.get("prior_std"))
+        actor.load_state_dict(weights["actor"])
+        actors.append(actor.to(device).eval().requires_grad_(False))
     cfg = s1["config"]
-    actor = FlashSACActor(cfg["blocks"], cfg["obs_dim"], cfg["actor_width"], cfg["action_dim"], cfg.get("prior_std"))
-    actor.load_state_dict(s1["actor"])
-    actor = actor.to(device).eval().requires_grad_(False)
     window = s1.get("tracker_window", "spread")
 
     geometry = SceneGeometryCfg(can_mass=.1)
@@ -97,28 +113,47 @@ def train(args):
     try:
         from mujoco_warp._src.types import OverflowType
 
+        motor = None
+        if args.motor_strength:
+            # Per-world actuator fields replace model arrays: make them before anything reads the model.
+            from hskill.embodiment.g1_aloha import BODY_JOINT_NAMES
+            from hskill.embodiment.motor_strength import MotorStrength
+
+            motor = MotorStrength(env, BODY_JOINT_NAMES)
         env.sim.wp_model.opt.warn_overflow = int(env.sim.wp_model.opt.warn_overflow) & ~int(OverflowType.LS_ITERATIONS)
         env.sim.create_graph()
         ctrl = BatchedOfficialFive(env, args.fm, release=args.tracker_release, fm_batch=args.fm_batch,
                                    gripper_hysteresis=tuple(s1["gripper_hysteresis"]) if s1["gripper_hysteresis"] else None,
-                                   tracker_window=window, tracker_weights=args.init_tracker_weights)
+                                   tracker_window=window, tracker_weights=args.init_tracker_weights,
+                                   # The plans the noise actors were trained to send: continued chunks, a carried lead.
+                                   continue_frames=s1.get("continue_frames") or 0, carry_lead=s1.get("carry_lead") or 0.0,
+                                   command_drift=args.command_drift)
         fm = ctrl.fm.eval().requires_grad_(False)
         task = FivePointTask(env, ctrl, geometry, args.episode_seconds, 1.0, args.seed, args.seed,
                              phases=PHASES, measured_gripper=s1["measured_gripper"], reach_weight=s1["reach_weight"],
-                             dense_starts=s1["dense_starts"],
+                             dense_starts=s1["dense_starts"] or args.intent == "demo",
                              task_cfg=TaskCfg(upright_release=s1["upright_release"], throw_speed=s1["throw_speed"]),
                              noise_scale=s1["noise_scale"], noise_repeat=s1["noise_repeat"],
-                             can_extra_mass=args.can_extra_mass)
+                             can_extra_mass=args.can_extra_mass, motor=motor, motor_strength=args.motor_strength,
+                             # The noise actors read the execution feedback they were trained with.
+                             feedback_segments=s1.get("feedback_segments") or 0, action_delay_max=args.action_delay_max)
         n, steps_e, tracker = task.n, fm.execute_steps, ctrl.tracker
         graph = tracker.graph
         released = {name: value.clone() for name, value in graph.constants.items() if name.startswith("policy.")}
-        policy = TrainableOnnx(graph, PARTS[args.train_parts])
+        if args.lora_rank:
+            policy = LoraOnnx(graph, PARTS[args.train_parts], args.lora_rank)
+            print(f"Adapters of rank {args.lora_rank} on {len(policy.names)} matrices: "
+                  f"{sum(p.numel() for p in policy.parameters())} parameters, the released weights stay fixed", flush=True)
+        else:
+            policy = TrainableOnnx(graph, PARTS[args.train_parts])
         log_std = nn.Parameter(torch.full((29,), math.log(args.action_std), device=device))
         constants = dict(tracker.constants)
         point_mask = torch.as_tensor(tracker.mask, device=device)
         anchor = torch.zeros(29, device=device)
         anchor[LEGS], anchor[WAIST], anchor[ARMS] = args.anchor_legs, args.anchor_waist, args.anchor_arms
         prior_worlds = torch.arange(n, device=device) < round(args.prior_fraction * n)
+        # The other worlds are shared out among the noise actors (world index modulo their number).
+        owner = torch.where(prior_worlds, -1, torch.arange(n, device=device) % len(actors))
         scale = s1["noise_scale"]
 
         def feeds_of(history, goal, heading):
@@ -137,7 +172,40 @@ def train(args):
             ahead = torch.stack([ctrl.plan_pos[:, min(k + d, fm.horizon - 1), 3:5] - wrists for d in (1, 4, 8)], 1)
             ahead = quat_apply_inverse(heading[:, None, None].expand(-1, 3, 2, -1), ahead).flatten(1)
             return torch.cat((task.state(), torch.nan_to_num(ahead).clamp(-2, 2),
-                              torch.full((n, 1), k / steps_e, device=device), task.extra_mass[:, None]), -1)
+                              torch.full((n, 1), k / steps_e, device=device), task.extra_mass[:, None],
+                              task.motor_scale[:, None] - 1,
+                              *((task.delay[:, None].float(),) if args.action_delay_max else ())), -1)
+
+        from humanoid_diffusion.keypoints import KP_BODY_NAMES
+
+        points = [ctrl.robot.body_names.index(name) for name in KP_BODY_NAMES]
+        weight = torch.tensor([args.pelvis_weight, args.ankle_weight, args.ankle_weight, args.wrist_weight,
+                               args.wrist_weight], device=device)
+        parts = {}
+
+        def command_error(k):
+            """Weighted distance (m) of the measured five points from the plan frame of this step, plus the
+            wrist orientation error."""
+            data, frame = ctrl.robot.data, min(k + 1, fm.horizon - 1)
+            distance = (ctrl.plan_pos[:, frame] - data.body_link_pos_w[:, points]).norm(dim=-1)
+            dot = (ctrl.plan_quat[:, frame, 3:5] * data.body_link_quat_w[:, points[3:]]).sum(-1).abs()
+            angle = 2 * torch.acos(dot.clamp(max=1.0)).mean(-1)
+            parts["wrist"], parts["rot"] = distance[:, 3:].mean(-1), angle
+            return (distance * weight).sum(-1) / weight.sum() + args.wrist_rot_scale * angle
+
+        task.error_fn = command_error
+        if args.intent == "demo":
+            from experiments.eval_overcommand import DemoPlans
+
+            demo = DemoPlans(args.demo_root, sorted(set(task.starts.episode_ids)), fm.horizon, device)
+
+            def recorded_plan():
+                rows = task.row
+                ctrl.set_plan(demo.prediction([task.starts.episode_ids[r] for r in rows.tolist()],
+                                              (task.starts.frame[rows] + task.steps.cpu()).tolist()))
+
+            task.plan_fn = recorded_plan
+            print(f"Plans are the recorded motion of {len(demo.data)} episodes", flush=True)
 
         horizon = args.decisions * steps_e
         critic = None
@@ -155,7 +223,7 @@ def train(args):
                                    ("heading", feeds["human_heading"]), ("action", action), ("original", original),
                                    ("features", features)):
                     buf[key] = torch.zeros(horizon, *value.shape, device=device, dtype=value.dtype)
-                for key in ("logp", "reward", "error"):
+                for key in ("logp", "reward", "error", "wrist", "rot"):
                     buf[key] = torch.zeros(horizon, n, device=device)
                 for key in ("valid", "done"):
                     buf[key] = torch.zeros(horizon, n, dtype=torch.bool, device=device)
@@ -175,6 +243,7 @@ def train(args):
                 reward = args.track_weight * torch.exp(-(error / args.track_sigma) ** 2)
             reward = reward - args.fail_penalty * (failed & stepped)
             buf["reward"][t], buf["valid"][t], buf["done"][t], buf["error"][t] = reward, stepped, finished, error
+            buf["wrist"][t], buf["rot"][t] = torch.nan_to_num(parts["wrist"], nan=1.0), torch.nan_to_num(parts["rot"], nan=3.0)
             cursor["t"] = t + 1
 
         tracker.policy, task.step_hook = act, after_step
@@ -196,10 +265,11 @@ def train(args):
                 buf["done"].zero_()
             for d in range(args.decisions):
                 with torch.no_grad():
-                    mean, _ = actor.get_mean_and_std(obs, training=False)
-                    action = mean.tanh()
-                    noise = torch.randn(n, cfg["action_dim"], device=device).clamp(-scale, scale) / scale
-                    action = torch.where(prior_worlds[:, None], noise, action)
+                    action = torch.randn(n, cfg["action_dim"], device=device).clamp(-scale, scale) / scale
+                    for j, actor in enumerate(actors):
+                        mine = owner == j
+                        mean, _ = actor.get_mean_and_std(obs[mine], training=False)
+                        action[mine] = mean.tanh()
                 first = cursor["t"]
                 transition = task.step(obs, state, action, policy_controlled=True)
                 if cursor["t"] != first + steps_e:  # every world ended before the chunk did: pad the rest as idle
@@ -230,7 +300,11 @@ def train(args):
                     critic.calibrate(flat)
                     critic_opt = torch.optim.Adam(critic.parameters(), lr=args.critic_lr)
                     if saved is not None:
-                        policy.load_weights_dict(saved["tracker"])
+                        if args.lora_rank:
+                            policy.load_state_dict(saved["lora"])
+                            policy.refresh()
+                        else:
+                            policy.load_weights_dict(saved["tracker"])
                         log_std.copy_(saved["log_std"])
                         critic.load_state_dict(saved["critic"])
                         actor_opt.load_state_dict(saved["actor_opt"])
@@ -299,11 +373,15 @@ def train(args):
                     loss.backward()
                     nn.utils.clip_grad_norm_(trainable, args.max_grad_norm)
                     actor_opt.step()
+                    if args.lora_rank:
+                        policy.refresh()
                     with torch.no_grad():
                         log_std.clamp_(math.log(args.min_std), math.log(args.max_std))
                     metrics["policy_loss"] -= surrogate.item()
                     metrics["anchor"] += anchor_loss.item()
                     metrics["clip_fraction"] += ((ratio - 1).abs() > args.clip).float().mean().item()
+            if args.lora_rank:
+                policy.refresh()  # an update that stopped after its forward pass left matrices with a graph attached
             if not torch.isfinite(torch.cat([w.flatten() for w in policy.weights])).all():
                 raise RuntimeError("Tracker weights became nonfinite")
             if it % args.log_every == 0 or it == args.iterations:
@@ -311,6 +389,7 @@ def train(args):
                 count = episodes[0].clamp_min(1)
                 row = dict(iteration=global_it, control_steps=int(keep.sum()), seconds=round(now - clock, 1),
                            wrist_error_m=buf["error"][valid].mean().item(),
+                           wrist_distance_m=buf["wrist"][valid].mean().item(), wrist_angle_rad=buf["rot"][valid].mean().item(),
                            wrist_error_policy_m=buf["error"][:, ~prior_worlds][valid[:, ~prior_worlds]].mean().item(),
                            track_reward=buf["reward"][valid].mean().item(),
                            task_reward_per_decision=task_reward.sum().item() / max(1, n * args.decisions),
@@ -331,9 +410,12 @@ def train(args):
             if it % args.save_every == 0 or it == args.iterations:
                 ckpt = dict(tracker=policy.weights_dict(), log_std=log_std.detach().cpu(), critic=critic.state_dict(),
                             actor_opt=actor_opt.state_dict(), critic_opt=critic_opt.state_dict(), iteration=global_it,
-                            lr=lr["actor"],
-                            s1=str(args.s1), train_parts=args.train_parts, track_weight=args.track_weight,
-                            task_weight=args.task_weight, can_extra_mass=args.can_extra_mass, tracker_window=window)
+                            lr=lr["actor"], lora_rank=args.lora_rank, motor_strength=args.motor_strength,
+                            action_delay_max=args.action_delay_max, command_drift=args.command_drift,
+                            **({"lora": policy.state_dict()} if args.lora_rank else {}),
+                            s1=" ".join(map(str, args.s1)), train_parts=args.train_parts, track_weight=args.track_weight,
+                            task_weight=args.task_weight, can_extra_mass=args.can_extra_mass, tracker_window=window,
+                            intent=args.intent, point_weights=weight.tolist(), wrist_rot_scale=args.wrist_rot_scale)
                 atomic_save(ckpt, args.out_dir / "s0.pt")
                 if args.snapshot_every and global_it % args.snapshot_every == 0:
                     atomic_save(ckpt, args.out_dir / f"s0-{global_it:06d}.pt")
@@ -352,7 +434,17 @@ def main():
 
     task_stats = EPISODE_STATS
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("--s1", type=Path, required=True, help="Frozen FlashSAC noise actor (flashsac.pt)")
+    p.add_argument("--s1", type=Path, nargs="+", required=True,
+                   help="Frozen FlashSAC noise actors (flashsac.pt); several share the worlds equally")
+    p.add_argument("--lora-rank", type=int, default=0,
+                   help="Train low-rank adapters of this rank on the chosen parts' matrices instead of their weights")
+    p.add_argument("--motor-strength", type=float, nargs=2, metavar=("LOW", "HIGH"),
+                   help="Each episode's body motor gains and force limits are scaled by a factor in this range")
+    p.add_argument("--command-drift", type=float, default=0.0, metavar="M",
+                   help="Move every plan's wrist targets by a random offset per wrist (up to M m horizontally, M/2 "
+                        "vertically, held for 1 to 6 decisions): the tracker is rewarded for going where it is told")
+    p.add_argument("--action-delay-max", type=int, default=0, metavar="STEPS",
+                   help="Each episode's joint targets reach the motors 0..STEPS control steps (20 ms each) late")
     p.add_argument("--fm", type=Path, default=Path("downloads/5points_FM/fivepoints_fm.pt"))
     p.add_argument("--tracker-release", type=Path, default=Path("downloads/morphmimic-v0.1"))
     p.add_argument("--init-tracker-weights", type=Path, help="Start from fine-tuned tracker weights instead of the release")
@@ -366,6 +458,15 @@ def main():
                    help="encoder: the human goal encoder (how a command is read); decoder: latent and proprioception to action")
     p.add_argument("--prior-fraction", type=float, default=0.25, help="Worlds driven by the FM prior instead of the noise actor")
     p.add_argument("--can-extra-mass", type=float, default=0.0, help="Each episode's can weighs up to this many kg more")
+    p.add_argument("--intent", choices=("s1", "demo"), default="s1",
+                   help="Whose plans the tracker follows: the frozen S1's, or the demonstrations' recorded motion")
+    p.add_argument("--demo-root", type=Path, default=Path("data/residual_rl/can_pnp"),
+                   help="The demonstrations (LeRobot export with derived/keypoints_v1), for --intent demo")
+    p.add_argument("--pelvis-weight", type=float, default=0.0, help="Weight of the pelvis in the command error")
+    p.add_argument("--ankle-weight", type=float, default=0.0, help="Weight of each ankle in the command error")
+    p.add_argument("--wrist-weight", type=float, default=1.0, help="Weight of each wrist in the command error")
+    p.add_argument("--wrist-rot-scale", type=float, default=0.0,
+                   help="m / rad: the wrist orientation error added to the command error (0: positions only)")
     p.add_argument("--track-weight", type=float, default=1.0)
     p.add_argument("--track-kind", choices=("linear", "kernel"), default="linear")
     p.add_argument("--track-sigma", type=float, default=0.03, help="m: the error at which the linear reward is 0")

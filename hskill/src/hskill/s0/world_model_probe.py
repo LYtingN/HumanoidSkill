@@ -80,8 +80,9 @@ class WorldModelProbe:
         self.actual = None
 
     @torch.no_grad()
-    def predict(self, decision):
-        """Call after ``set_plan`` and before the plan's first control step."""
+    def rollout(self):
+        """States [N, steps, 240] the tracker network and the world model alone predict for the plan just set
+        (call after ``set_plan`` and before the plan's first control step); also keeps the first action."""
         tr, device = self.tracker, self.ctx.device
         state = self.state()
         history = torch.as_tensor(tr.history, device=device)
@@ -99,7 +100,18 @@ class WorldModelProbe:
                 self.first = action
             state = self.wm.step(state, action, self.ctx)
             chain.append(state)
-        self.decision, self.chain = decision, torch.stack(chain, 1)
+        return torch.stack(chain, 1)
+
+    @torch.no_grad()
+    def wrists(self):
+        """World positions [N, steps, 2, 3] the left and right wrist are predicted to reach at the end of each
+        control step of the plan just set, under the physics the world model was trained on."""
+        return self.points(self.rollout())[:, :, 1:] + self.ctrl.env.scene.env_origins[:, None, None]
+
+    @torch.no_grad()
+    def predict(self, decision):
+        """Call after ``set_plan`` and before the plan's first control step."""
+        self.decision, self.chain = decision, self.rollout()
         self.actual, self.actions = [self.state()], []
 
     @torch.no_grad()

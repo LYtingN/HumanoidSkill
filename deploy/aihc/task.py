@@ -124,12 +124,15 @@ def blockers(site, profile, settings):
         tuned = settings.get("tracker_weights", {})
         if not isinstance(tuned, dict) or (isinstance(labels, dict) and set(tuned) - set(labels)):
             errors.append("overcommand-eval: tracker_weights must map checkpoint labels to CFS weight files")
-        if settings.get("conditions", "full") not in ("full", "core", "physics", "load", "demo"):
-            errors.append("overcommand-eval: conditions must be full, core, physics, load or demo")
+        if settings.get("conditions", "full") not in ("full", "core", "physics", "load", "demo", "pair", "dynamics", "transfer", "ruler", "library", "twin", "priorload", "video"):
+            errors.append("overcommand-eval: conditions must be full, core, physics, load, demo, pair, dynamics, transfer, ruler, library, twin, priorload or video")
         if type(settings.get("jobs", 1)) is not int or settings.get("jobs", 1) < 1:
             errors.append("overcommand-eval: jobs must be a positive integer")
         if site.get("gpu_count") != 1:
             errors.append("overcommand-eval runs on one GPU; set resources.gpu_count to 1")
+    more = settings.get("s1_more", [])
+    if not isinstance(more, list) or not all(isinstance(x, str) and x.startswith("/") for x in more):
+        errors.append("s1_more must be a JSON array of absolute paths of further noise actors")
     if profile == "fivepoint-s0" and site.get("gpu_count") != 1:
         errors.append("fivepoint-s0 runs in one process; set resources.gpu_count to 1")
     args = settings.get("args", [])

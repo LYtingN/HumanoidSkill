@@ -135,6 +135,8 @@ class SubmissionTests(unittest.TestCase):
         self.assertEqual(task.blockers(self.site, "overcommand-eval", dict(settings, conditions="physics")), [])
         self.assertEqual(task.blockers(self.site, "overcommand-eval", dict(settings, conditions="load")), [])
         self.assertEqual(task.blockers(self.site, "overcommand-eval", dict(settings, conditions="demo")), [])
+        self.assertEqual(task.blockers(self.site, "overcommand-eval", dict(settings, conditions="dynamics")), [])
+        self.assertEqual(task.blockers(self.site, "overcommand-eval", dict(settings, conditions="transfer")), [])
         self.assertTrue(task.blockers(self.site, "overcommand-eval", dict(settings, conditions="other")))
 
     def test_fivepoint_s0_profile(self):

@@ -73,6 +73,27 @@ def _broadcast_module(module, src=0):
             dist.broadcast(tensor.data, src)
 
 
+def _widened(value, width, at, fill=0.0):
+    """``value`` with entries of ``fill`` inserted at index ``at`` of its last axis, up to ``width``."""
+    pad = value.new_full((*value.shape[:-1], width - value.shape[-1]), fill)
+    return torch.cat((value[..., :at], pad, value[..., at:]), -1)
+
+
+def grow_inputs(state, shapes, at):
+    """A network state whose input layer is narrower than ``shapes``: the new inputs are inserted at
+    index ``at`` with zero weights (unit batch-norm scale and variance, zero mean and bias), so the
+    network computes what it did before whatever the new inputs hold."""
+    grown = {}
+    for key, value in state.items():
+        want = shapes[key]
+        if value.shape != want:
+            if value.shape[:-1] != want[:-1] or value.shape[-1] > want[-1]:
+                raise ValueError(f"Cannot grow {key} from {tuple(value.shape)} to {tuple(want)}")
+            value = _widened(value, want[-1], at, 1.0 if key.endswith(("norm.weight", "running_var")) else 0.0)
+        grown[key] = value
+    return grown
+
+
 class Replay:
     """CPU ring storing actual FM decisions, including their pre-reset successors."""
 
@@ -225,14 +246,34 @@ class FlashSAC:
                     normalizer=dict(G_r_max=self.normalizer.G_r_max, mean=rms.mean, var=rms.var, count=rms.count))
 
     def load_checkpoint(self, ckpt):
+        """A checkpoint with fewer actor observations or critic state features than this learner is grown:
+        the new actor inputs go last, the new critic features go after the checkpoint's (before the action)."""
         if ckpt.get("algorithm") != "flashsac" or "optimizers" not in ckpt:
             raise ValueError("Resuming needs a full FlashSAC training checkpoint")
-        if ckpt["config"] != self.config:
-            raise ValueError(f"FlashSAC configuration differs: {ckpt['config']} vs {self.config}")
+        old = ckpt["config"]
+        sizes = ("obs_dim", "state_dim")
+        if ({k: v for k, v in old.items() if k not in sizes} != {k: v for k, v in self.config.items() if k not in sizes}
+                or any(old[k] > self.config[k] for k in sizes)):
+            raise ValueError(f"FlashSAC configuration differs: {old} vs {self.config}")
+        at = dict(actor=old["obs_dim"], critic=old["state_dim"], target=old["state_dim"])
         for key in ("actor", "critic", "target", "temperature"):
-            getattr(self, key).network.load_state_dict(ckpt[key])
+            network = getattr(self, key).network
+            state = ckpt[key]
+            if key in at:
+                state = grow_inputs(state, {k: v.shape for k, v in network.state_dict().items()}, at[key])
+            network.load_state_dict(state)
         for key, state in ckpt["optimizers"].items():
-            getattr(self, key).optimizer.load_state_dict(state)
+            optimizer = getattr(self, key).optimizer
+            optimizer.load_state_dict(state)
+            inner = optimizer.optimizer
+            for group in inner.param_groups:  # moment estimates of a grown input layer
+                for parameter in group["params"]:
+                    for name, value in inner.state.get(parameter, {}).items():
+                        if torch.is_tensor(value) and value.ndim and value.shape != parameter.shape:
+                            inner.state[parameter][name] = _widened(value, parameter.shape[-1], at[key])
+        if old != self.config:
+            print(f"Grew the checkpoint's inputs: actor {old['obs_dim']} -> {self.config['obs_dim']}, "
+                  f"critic state {old['state_dim']} -> {self.config['state_dim']}", flush=True)
         norm, rms = ckpt["normalizer"], self.normalizer.G_rms
         self.normalizer.G_r_max = norm["G_r_max"].to(self.device)
         rms.mean, rms.var, rms.count = (norm[k].to(self.device) for k in ("mean", "var", "count"))

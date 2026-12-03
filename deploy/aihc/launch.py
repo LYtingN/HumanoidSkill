@@ -38,6 +38,7 @@ def training_args(profile, settings, output):
         init = (["--init-tracker-weights", settings["init_tracker_weights"]]
                 if settings.get("init_tracker_weights") else [])
         return ["--fm", settings["fm"], "--tracker-release", settings["tracker_release"], "--s1", settings["s1"],
+                *settings.get("s1_more", []),
                 "--out-dir", str(output), *init] + settings.get("args", [])
     return ["--tracker-checkpoint", settings["tracker"],
             "--diffusion-checkpoint", settings["diffusion"],

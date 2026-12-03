@@ -23,7 +23,8 @@ from hskill.learners.flashsac.learner import FlashSAC, Replay
 
 # Per-episode outcomes summed over a log window (means are reported).
 EPISODE_STATS = ("return", "length_s", "success", "held", "lifted", "entered_box", "toppled", "thrown",
-                 "env_terminated", "min_gripper_can_m", "min_can_goal_m", "wrist_command_error_m")
+                 "env_terminated", "min_gripper_can_m", "min_can_goal_m", "wrist_command_error_m",
+                 "wrist_penalized_error_m")
 PHASE_STATS = ("success", "held", "lifted", "entered_box", "toppled", "thrown", "env_terminated", "return",
                "wrist_command_error_m")
 
@@ -47,7 +48,8 @@ class FivePointTask:
     def __init__(self, env, controller, geometry, seconds, gamma, seed, sampler_seed,
                  phases=PHASES, slack=1.5, margin=4.0, eval_envs=0, eval_offset=0, measured_gripper=True,
                  reach_weight=0.0, dense_starts=False, task_cfg=None, noise_scale=3.0, noise_repeat=False,
-                 csp_control=False, track_weight=0.0, track_free=0.02, can_extra_mass=0.0):
+                 csp_control=False, track_weight=0.0, track_free=0.02, can_extra_mass=0.0,
+                 feedback_segments=0, motor=None, motor_strength=None, action_delay_max=0, critic_physics=False):
         from can_pnp.starts import DenseStarts, GraspStarts, VAL_EPISODES
         from hskill.data.sgs import SuccessGuidedSampler
         from hskill.embodiment.g1_aloha import KEYPOINT_BODIES, RIGHT_EEF
@@ -68,10 +70,28 @@ class FivePointTask:
         # Load randomization: each episode's can weighs up to can_extra_mass kg more, as a constant downward
         # force on the can (its inertia stays that of the scene's can). 0: the scene's can.
         self.can_extra_mass = can_extra_mass
+        # Actuation randomization: each episode's body motors are motor_strength = (low, high) times as strong
+        # (gains and force limits, written through ``motor``, a hskill.embodiment.motor_strength.MotorStrength
+        # made before the controller), and the tracker's joint targets reach them 0..action_delay_max control
+        # steps late. None / 0: the scene's motors, no delay.
+        if (motor is None) != (motor_strength is None):
+            raise ValueError("motor and motor_strength go together")
+        self.motor, self.motor_range, self.delay_max = motor, motor_strength, action_delay_max
+        # The critic also sees the episode's hidden physics (extra mass kg, motor strength - 1, delay steps).
+        self.critic_physics = critic_physics
         # Per control step: step_hook(k, stepped, finished, failed, error), the masks [N] of the worlds whose
         # episode took this step, ended with it, and ended by an environment termination, and the wrist command
         # error (m) after it. Used by experiments/train_s0_fivepoint.py.
         self.step_hook = None
+        # plan_fn(), when set, sets the controller's plan of every decision instead of the FM sample (the
+        # action is then unused); error_fn(k), when set, gives the step's command error [N] (m) instead of
+        # the mean wrist distance. Both are used by experiments/train_s0_fivepoint.py.
+        self.plan_fn = self.error_fn = None
+        # predict_fn(), when set, is called after every decision's plan is set and gives the wrists' positions
+        # [N, steps, 2, 3] predicted for its control steps; the track penalty then compares the plan with these
+        # instead of the measured wrists (what the plan asks beyond what the tracker would do under nominal
+        # physics, so a shortfall the physics causes costs nothing).
+        self.predict_fn = None
         self.csp_control = csp_control
         self.n, device = env.num_envs, env.device
         self.gamma = gamma
@@ -122,6 +142,22 @@ class FivePointTask:
         from humanoid_diffusion.keypoints import KP_BODY_NAMES
         self.wrists = [robot.body_names.index(name) for name in KP_BODY_NAMES[3:5]]  # the plan's points 3, 4
         self.track_sum = torch.zeros(self.n, device=device)
+        self.penalized_sum = torch.zeros(self.n, device=device)
+        # Execution feedback (hskill.s0.execution_feedback), appended to the actor's observation: what the
+        # last feedback_segments plans asked of the feet and wrists and what happened. 0: none.
+        self.feedback = None
+        if feedback_segments:
+            from hskill.s0.execution_feedback import ExecutionFeedback
+
+            self.feedback = ExecutionFeedback(self.n, feedback_segments, device)
+            self.fb_points = [robot.body_names.index(name) for name in KP_BODY_NAMES[1:5]]
+            self.fb_pelvis = robot.body_names.index(KP_BODY_NAMES[0])
+        self.cond_dim = controller.condition_tokens * controller.fm.n_emb
+        self.obs_dim = self.cond_dim + (self.feedback.dim if self.feedback else 0)
+        self.motor_scale = torch.ones(self.n, device=device)
+        self.delay = torch.zeros(self.n, dtype=torch.long, device=device)
+        self.pending = None
+        self.undelayed = torch.ones(self.n, dtype=torch.bool, device=device)
         self.extra_mass = torch.zeros(self.n, device=device)
         self.load_generator = torch.Generator().manual_seed(seed + 7919)
         self.track_steps = torch.zeros(self.n, device=device)
@@ -158,11 +194,18 @@ class FivePointTask:
         can = torch.cat((self.can.root_link_pos_w[ids] - origin, self.can.root_link_quat_w[ids],
                          self.can.root_link_lin_vel_w[ids]), -1)
         left = (self.limit[ids] - self.steps[ids]).float() * env.step_dt
-        return task_state_features(self.spec.canonical(s), s, kp, can, self.held()[ids].float(),
-                                   self.task.goal[ids] - origin, left)
+        features = task_state_features(self.spec.canonical(s), s, kp, can, self.held()[ids].float(),
+                                       self.task.goal[ids] - origin, left)
+        if self.critic_physics:
+            physics = torch.stack((self.extra_mass[ids], self.motor_scale[ids] - 1., self.delay[ids].float()), -1)
+            features = torch.cat((features, physics.to(features.dtype)), -1)
+        return features
 
     def observation(self, ids=None):
-        return self.ctrl.encode(ids).flatten(1), self.state(ids)
+        obs = self.ctrl.encode(ids).flatten(1)
+        if self.feedback is not None:
+            obs = torch.cat((obs, self.feedback.features(ids).to(obs.dtype)), -1)
+        return obs, self.state(ids)
 
     @torch.no_grad()
     def reset(self, mask=None):
@@ -200,9 +243,19 @@ class FivePointTask:
         self.grasped[ids] = self.held_start[self.phase[ids]]
         self.min_grip[ids] = math.inf
         self.track_sum[ids] = 0
+        self.penalized_sum[ids] = 0
         self.track_steps[ids] = 0
         if self.can_extra_mass:
             self.extra_mass[ids] = (torch.rand(len(ids), generator=self.load_generator) * self.can_extra_mass).to(device)
+        if self.motor is not None:
+            low, high = self.motor_range
+            self.motor_scale[ids] = (low + (high - low) * torch.rand(len(ids), generator=self.load_generator)).to(device)
+            self.motor.set(ids, self.motor_scale[ids])
+        if self.delay_max:
+            self.delay[ids] = torch.randint(self.delay_max + 1, (len(ids),), generator=self.load_generator).to(device)
+            self.undelayed[ids] = True
+        if self.feedback is not None:
+            self.feedback.reset(ids)
         self.ctrl.reset_worlds(ids)
         return self.observation(ids)
 
@@ -225,23 +278,33 @@ class FivePointTask:
         if not policy_controlled:
             self.policy_episode.zero_()
         ctrl, fm, task, n = self.ctrl, self.ctrl.fm, self.task, self.n
-        cond = obs.reshape(n, ctrl.condition_tokens, fm.n_emb)
+        cond = obs[:, :self.cond_dim].reshape(n, ctrl.condition_tokens, fm.n_emb)
         # Q and replay use the bounded SAC action. Only the FM receives the scaled latent.
         frames = 1 if self.noise_repeat else fm.horizon
         latent_action = action[:, :-1] if self.csp_control else action
         noise = (self.noise_scale * latent_action.reshape(n, frames, fm.action_dim)).expand(n, fm.horizon, fm.action_dim)
-        if self.csp_control:
+        if self.plan_fn is not None:
+            self.plan_fn()
+        elif self.csp_control:
             self.context_level = (action[:, -1] + 1) * .5
             ctrl.set_plan(ctrl.sample(cond, noise, context_timestep=self.context_level))
         else:
             ctrl.set_plan(ctrl.sample(cond, noise))
+        body = ctrl.robot.data
+        if self.feedback is not None:
+            reach = min(fm.execute_steps, fm.horizon - 1)  # the plan frame the body should be at by the next decision
+            self.feedback.begin(body.body_link_pos_w[:, self.fb_points], body.body_link_pos_w[:, self.fb_pelvis],
+                                body.body_link_quat_w[:, self.fb_pelvis], ctrl.plan_pos[:, reach, 1:5],
+                                ctrl.plan_pos[:, reach, 0])
         if self.can_extra_mass:
             # A reset clears external forces: write the load again at every decision.
             wrench = torch.zeros(n, 1, 3, device=obs.device)
             wrench[:, 0, 2] = -9.81 * self.extra_mass
             self.env.scene["can"].write_external_wrench_to_sim(wrench, torch.zeros_like(wrench))
+        predicted = self.predict_fn() if self.predict_fn is not None else None
         before = self.potential()
         live = torch.ones(n, dtype=torch.bool, device=obs.device)
+        chunk_penalized = torch.zeros(n, device=obs.device)
         terminal = torch.zeros_like(live)
         auto_any = torch.zeros_like(live)
         chunk_error = torch.zeros(n, device=obs.device)
@@ -251,6 +314,16 @@ class FivePointTask:
             ctrl.render = k >= fm.execute_steps - fm.obs_horizon
             stepped = live.clone()
             command = ctrl.execute_plan()
+            if self.delay_max:
+                # pending[-1] is this step's joint targets, pending[-1 - d] those of d steps ago; a new
+                # episode starts with its first targets in every slot.
+                targets = command[:, :29].clone()
+                if self.pending is None:
+                    self.pending = targets[None].repeat(self.delay_max + 1, 1, 1)
+                self.pending[:, self.undelayed] = targets[self.undelayed]
+                self.undelayed[:] = False
+                self.pending = torch.cat((self.pending[1:], targets[None]))
+                command[:, :29] = self.pending[self.delay_max - self.delay, torch.arange(n, device=obs.device)]
             released = ctrl.commanded_width[:, 1] > task.cfg.release_opening
             _, _, terminated, truncated, _ = self.env.step(command)
             # A nonfinite command ends the episode like an environment termination (no bootstrap).
@@ -267,9 +340,13 @@ class FivePointTask:
             self.grasped |= held & accounted
             planned = ctrl.plan_pos[:, min(k + 1, fm.horizon - 1), 3:5]
             error = (planned - ctrl.robot.data.body_link_pos_w[:, self.wrists]).norm(dim=-1).mean(-1)
+            if self.error_fn is not None:
+                error = self.error_fn(k)
             counted = accounted & torch.isfinite(error)
             chunk_error += torch.where(counted, error, 0.)
             chunk_steps += counted
+            penalized = error if predicted is None else (planned - predicted[:, k]).norm(dim=-1).mean(-1)
+            chunk_penalized += torch.where(counted, torch.nan_to_num(penalized, nan=0., posinf=0.), 0.)
             self.min_grip = torch.where(accounted, torch.minimum(self.min_grip, self.gripper_can_distance()),
                                         self.min_grip)
             ends = live & (auto | task.placed | task.toppled | task.thrown)
@@ -284,6 +361,8 @@ class FivePointTask:
                 break  # every world restarts, which refreshes its history
         ctrl.render = True
         done = ~live
+        if self.feedback is not None:
+            self.feedback.end(body.body_link_pos_w[:, self.fb_points], body.body_link_pos_w[:, self.fb_pelvis], live)
         # Finished worlds have no bootstrap state. Mark them absorbing, including worlds
         # that finished early and idled while the rest of the chunk executed.
         next_obs, next_state = self.observation()
@@ -292,15 +371,17 @@ class FivePointTask:
         phi = torch.where(terminal, 0., self.potential())
         reward = task.terminal_reward() + self.gamma * phi - before
         self.track_sum += chunk_error
+        self.penalized_sum += chunk_penalized
         self.track_steps += chunk_steps
         if self.track_weight:
-            reward = reward - self.track_weight * (chunk_error / chunk_steps.clamp_min(1) - self.track_free).clamp_min(0.)
+            reward = reward - self.track_weight * (chunk_penalized / chunk_steps.clamp_min(1) - self.track_free).clamp_min(0.)
         self.sampler.observe(self.row, task.placed, done & ~self.eval_mask & self.policy_episode)
         self.episode_return += reward
         stats = torch.stack([self.episode_return, self.steps.float() * self.env.step_dt,
                              *(x.float() for x in (task.placed, self.held_any, task.lifted, task.entered,
                                                    task.toppled, task.thrown, auto_any)), self.min_grip, task.min_dist,
-                             self.track_sum / self.track_steps.clamp_min(1)], -1)
+                             self.track_sum / self.track_steps.clamp_min(1),
+                             self.penalized_sum / self.track_steps.clamp_min(1)], -1)
         self.finished = (stats, done)
         self.last_next = (next_obs, next_state)
         return dict(actor_observation=obs, observation=state, action=action, reward=reward,
@@ -368,7 +449,10 @@ def save_state(args, step, rank, world, device, learner, replay, task):
                     episode_seconds=args.episode_seconds, reach_weight=args.reach_weight, dense_starts=args.dense_starts, gripper_hysteresis=args.gripper_hysteresis or None, measured_gripper=args.measured_gripper,
                     fm=str(args.fm), tracker_release=str(args.tracker_release), tracker_window=args.tracker_window,
                     csp_control=args.csp_control, track_weight=args.track_weight, track_free=args.track_free,
-                    can_extra_mass=args.can_extra_mass,
+                    track_reference=args.track_reference, can_extra_mass=args.can_extra_mass, feedback_segments=args.feedback_segments,
+                    carry_lead=args.carry_lead, continue_frames=args.continue_frames,
+                    motor_strength=args.motor_strength, action_delay_max=args.action_delay_max,
+                    critic_physics=args.critic_physics,
                     tracker_weights=args.tracker_weights)
         atomic_save(ckpt, args.out_dir / "flashsac.pt")
         if args.snapshot_every and step % args.snapshot_every == 0:
@@ -430,6 +514,13 @@ def train(args, device, rank, world):
                                     enable_time_out=False, nan_termination=True),
                    device=str(device))
     try:
+        motor = None
+        if args.motor_strength:
+            # Per-world actuator fields replace model arrays: make them before anything reads the model.
+            from hskill.embodiment.g1_aloha import BODY_JOINT_NAMES
+            from hskill.embodiment.motor_strength import MotorStrength
+
+            motor = MotorStrength(env, BODY_JOINT_NAMES)
         if args.quiet_linesearch:
             # The linesearch iteration-limit warning is a print baked into the captured kernels;
             # clearing its bit (and recapturing) leaves the dynamics unchanged.
@@ -439,7 +530,8 @@ def train(args, device, rank, world):
             env.sim.create_graph()
         ctrl = BatchedOfficialFive(env, args.fm, release=args.tracker_release, fm_batch=args.fm_batch,
                                    gripper_hysteresis=tuple(args.gripper_hysteresis) if args.gripper_hysteresis else None,
-                                   tracker_window=args.tracker_window,
+                                   tracker_window=args.tracker_window, carry_lead=args.carry_lead,
+                                   continue_frames=args.continue_frames,
                                    tracker_weights=(args.tracker_weights if args.tracker_weights and len(args.tracker_weights) > 1
                                                     else (args.tracker_weights[0] if args.tracker_weights else None)))
         fm = ctrl.fm.eval().requires_grad_(False)
@@ -453,11 +545,19 @@ def train(args, device, rank, world):
                              task_cfg=TaskCfg(upright_release=args.upright_release, throw_speed=args.throw_speed),
                              noise_scale=args.noise_scale, noise_repeat=args.noise_repeat,
                              csp_control=args.csp_control, track_weight=args.track_weight, track_free=args.track_free,
-                             can_extra_mass=args.can_extra_mass)
+                             can_extra_mass=args.can_extra_mass, feedback_segments=args.feedback_segments,
+                             motor=motor, motor_strength=tuple(args.motor_strength) if args.motor_strength else None,
+                             action_delay_max=args.action_delay_max, critic_physics=args.critic_physics)
+        if args.track_reference == "predicted":
+            if not args.world_model or not args.track_weight:
+                raise ValueError("--track-reference predicted needs --world-model and a positive --track-weight")
+            from hskill.s0.world_model_probe import WorldModelProbe
+
+            task.predict_fn = WorldModelProbe(ctrl, args.world_model, args.world_model_source, 0.6).wrists
         action_dim = (1 if args.noise_repeat else fm.horizon) * fm.action_dim + int(args.csp_control)
         # Every rank owns a learner replica (gradients are averaged) and a replay shard.
         torch.manual_seed(args.seed)
-        learner = FlashSAC(ctrl.condition_tokens * fm.n_emb, FEAT_DIM, action_dim, device, args.gamma,
+        learner = FlashSAC(task.obs_dim, FEAT_DIM + 3 * int(args.critic_physics), action_dim, device, args.gamma,
                            noise_scale=args.noise_scale, target_std=args.target_std)
         if args.csp_control:
             # Start near clean conditioning (level .02); the actor can learn the full [0,1] range.
@@ -653,8 +753,29 @@ def main():
                    help="Reward lost per decision and metre of mean wrist command error beyond --track-free "
                         "(the measured wrists against the plan frame of the same step); 0 disables")
     p.add_argument("--track-free", type=float, default=0.02, help="Wrist command error (m) that costs nothing")
+    p.add_argument("--track-reference", choices=("measured", "predicted"), default="measured",
+                   help="What the track penalty compares the plan's wrists with: the measured wrists, or those a "
+                        "world model predicts the tracker reaches under nominal physics (needs --world-model)")
+    p.add_argument("--world-model", type=Path, help="MorphMimic G1 training checkpoint with a world model")
+    p.add_argument("--world-model-source", type=Path, default=Path("../morphmimic/src"),
+                   help="The src directory of the MorphMimic checkout the world model was trained with")
     p.add_argument("--can-extra-mass", type=float, default=0.0,
                    help="Each episode's can weighs up to this many kg more (uniform; a downward force on the can)")
+    p.add_argument("--carry-lead", type=float, default=0.0,
+                   help="At every replanning, add this share of the gap between the wrist targets last sent and the "
+                        "measured wrists to the new wrist targets (hskill.s0.official_five_batch). 0: off")
+    p.add_argument("--continue-frames", type=int, default=0,
+                   help="Pin a new plan's first frames to the unexecuted frames of the previous plan "
+                        "(hskill.s0.official_five_batch, chunk continuation). 0: off")
+    p.add_argument("--feedback-segments", type=int, default=0,
+                   help="Append execution feedback to the actor's observation: what each of the last N plans asked of "
+                        "the feet and wrists and what happened (0: none). A checkpoint without it is grown on resume")
+    p.add_argument("--motor-strength", type=float, nargs=2, metavar=("LOW", "HIGH"),
+                   help="Each episode's body motors are uniformly LOW..HIGH times as strong (gains and force limits)")
+    p.add_argument("--action-delay-max", type=int, default=0, metavar="STEPS",
+                   help="Each episode's joint targets reach the motors 0..STEPS control steps (20 ms each) late")
+    p.add_argument("--critic-physics", action=argparse.BooleanOptionalAction, default=False,
+                   help="The critic also sees the episode's extra mass, motor strength and delay")
     p.add_argument("--tracker-weights", nargs="+",
                    help="Fine-tuned tracker weights (experiments/train_s0_fivepoint.py) replacing the release's. "
                         "Several (\"released\" for the release's own): world i runs entry i %% count")
